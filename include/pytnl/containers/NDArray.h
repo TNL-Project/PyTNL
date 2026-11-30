@@ -10,6 +10,7 @@
 
 #include "dlpack.h"
 #include "buffer_protocol.h"
+#include "cuda_typestr.h"
 
 template< typename Index >
 void
@@ -295,6 +296,17 @@ export_NDArrayIndexer( nb::module_& m, const char* name )
 
 template< typename ArrayType >
 void
+cuda_ndarray_launch( ArrayType& self_cpp, nb::object kernel, const char* launcher_name )
+{
+   nb::object self_py = nb::find( self_cpp );
+   if( ! self_py )
+      self_py = nb::cast( &self_cpp, nb::rv_policy::reference );
+   nb::object launch = nb::module_::import_( "pytnl.cuda_kernels" ).attr( launcher_name );
+   launch( self_py, kernel );
+}
+
+template< typename ArrayType >
+void
 export_NDArray( nb::module_& m, const char* name )
 {
    using IndexerType = typename ArrayType::IndexerType;
@@ -460,8 +472,97 @@ export_NDArray( nb::module_& m, const char* name )
          .def_static( "__dlpack_device__", dlpack_device< ArrayType > );
    }
 
+   // Interoperability via CUDA Array Interface (CAI) version 3
+   // https://nvidia.github.io/numba-cuda/user/cuda_array_interface.html
+   //
+   // WARNING: this exposes the raw GPU device pointer as a Python integer in
+   // iface["data"][0]. The returned dict does NOT keep the source array alive;
+   // consumers must hold a reference to the TNL array for as long as they use
+   // the pointer. The read_only flag (iface["data"][1]) is advisory only -- CAI
+   // consumers such as CuPy or numba are not required to enforce it, so a
+   // ConstNDArrayView can still be mutated through a writable view created
+   // from the same pointer. Prefer DLPack (`__dlpack__`) for interop that
+   // preserves lifetime and const semantics.
+   if constexpr( std::is_same_v< DeviceType, TNL::Devices::Cuda > && nb::dtype< ValueType >().bits != 0 ) {
+      array.def_prop_ro(
+         "__cuda_array_interface__",
+         []( ArrayType& array ) -> nb::dict
+         {
+            constexpr std::size_t dim = ArrayType::getDimension();
+
+            // Build shape and byte-strides tuples dimension-by-dimension.
+            nb::list shape_list;
+            nb::list strides_list;
+            TNL::Algorithms::staticFor< std::size_t, 0, dim >(
+               [ & ]( auto i )
+               {
+                  shape_list.append( array.template getSize< i >() );
+                  // CAI strides are in bytes; TNL getStride returns element offset.
+                  strides_list.append(
+                     static_cast< std::ptrdiff_t >( array.template getStride< i >() )
+                     * static_cast< std::ptrdiff_t >( sizeof( std::remove_const_t< ValueType > ) ) );
+               } );
+
+            nb::dict iface;
+            iface[ "shape" ] = nb::tuple( shape_list );
+            // typestr: NumPy-format type string (endianness + kind + itemsize)
+            iface[ "typestr" ] = cuda_typestr< ValueType >();
+            // data: (device_pointer_as_int, read_only_flag)
+            iface[ "data" ] = nb::make_tuple(
+               reinterpret_cast< std::uintptr_t >( array.getData() ),
+               std::is_const_v< ValueType >  // True for ConstNDArrayView
+            );
+            iface[ "version" ] = 3;
+            // strides in bytes (None would only be valid for C-contiguous; NDArray may not be)
+            iface[ "strides" ] = nb::tuple( strides_list );
+            // stream: None — TNL does not associate a CUDA stream per array;
+            // consumers may enqueue operations on any stream immediately.
+            iface[ "stream" ] = nb::none();
+            return iface;
+         },
+         "CUDA Array Interface v3 dict. WARNING: exposes a raw device pointer; "
+         "the returned dict does not keep this array alive and read_only is advisory." );
+   }
+
    ndarray_indexing( array );
    ndarray_iteration( array );
+
+   // CUDA NDArrays lack forAll/forInterior/forBoundary in C++ (calling Python
+   // callbacks from a CUDA kernel does not work). Bind these methods to Python
+   // helpers that JIT-compile the callback via numba-cuda-mlir and launch the
+   // resulting kernel. The compiled kernel receives captured CUDA arrays as
+   // parameters (not globals) to avoid numba Global IR nodes that would keep
+   // nanobind instances alive past interpreter shutdown.
+   if constexpr( std::is_same_v< DeviceType, TNL::Devices::Cuda > ) {
+      array
+         .def(
+            "forAll",
+            []( ArrayType& self, nb::object kernel )
+            {
+               cuda_ndarray_launch( self, kernel, "launch_ndarray_for_all" );
+            },
+            nb::arg( "kernel" ),
+            "Evaluates the function `kernel` for all elements of the array. "
+            "Accepts a CompiledDeviceFunc (from @compile_device_func) or a raw @cuda.jit kernel." )
+         .def(
+            "forInterior",
+            []( ArrayType& self, nb::object kernel )
+            {
+               cuda_ndarray_launch( self, kernel, "launch_ndarray_for_interior" );
+            },
+            nb::arg( "kernel" ),
+            "Evaluates the function `kernel` for all interior elements of the array. "
+            "Requires a CompiledDeviceFunc (from @compile_device_func)." )
+         .def(
+            "forBoundary",
+            []( ArrayType& self, nb::object kernel )
+            {
+               cuda_ndarray_launch( self, kernel, "launch_ndarray_for_boundary" );
+            },
+            nb::arg( "kernel" ),
+            "Evaluates the function `kernel` for all boundary elements of the array. "
+            "Requires a CompiledDeviceFunc (from @compile_device_func)." );
+   }
 
    if constexpr( TNL::IsViewType< ArrayType >::value ) {
       array  //

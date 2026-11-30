@@ -9,6 +9,7 @@
 #include "dlpack.h"
 #include "indexing.h"
 #include "buffer_protocol.h"
+#include "cuda_typestr.h"
 
 template< typename ArrayType >
 void
@@ -203,6 +204,106 @@ export_Array( nb::module_& m, const char* name )
             },
             nb::sig( "def __dlpack__(self, **kwargs: typing.Any) -> typing_extensions.CapsuleType" ) )
          .def_static( "__dlpack_device__", dlpack_device< ArrayType > );
+   }
+
+   // Interoperability via CUDA Array Interface (CAI) version 3
+   // https://nvidia.github.io/numba-cuda/user/cuda_array_interface.html
+   //
+   // WARNING: this exposes the raw GPU device pointer as a Python integer in
+   // iface["data"][0]. The returned dict does NOT keep the source array alive;
+   // consumers must hold a reference to the TNL array for as long as they use
+   // the pointer. The read_only flag (iface["data"][1]) is advisory only -- CAI
+   // consumers such as CuPy or numba are not required to enforce it, so a
+   // ConstArrayView / ConstVectorView can still be mutated through a writable
+   // view created from the same pointer. Prefer DLPack (`__dlpack__`) for
+   // interop that preserves lifetime and const semantics.
+   if constexpr( std::is_same_v< DeviceType, TNL::Devices::Cuda > ) {
+      array.def_prop_ro(
+         "__cuda_array_interface__",
+         []( ArrayType& array ) -> nb::dict
+         {
+            nb::dict iface;
+            // shape: 1-tuple for 1D arrays
+            iface[ "shape" ] = nb::make_tuple( array.getSize() );
+            // typestr: NumPy-format type string (endianness + kind + itemsize)
+            iface[ "typestr" ] = cuda_typestr< ValueType >();
+            // data: (device_pointer_as_int, read_only_flag)
+            iface[ "data" ] = nb::make_tuple(
+               reinterpret_cast< std::uintptr_t >( array.getData() ),
+               std::is_const_v< ValueType >  // True for ConstArrayView / ConstVectorView
+            );
+            iface[ "version" ] = 3;
+            // strides: None signals C-contiguous layout
+            iface[ "strides" ] = nb::none();
+            // stream: None — TNL does not associate a CUDA stream per array;
+            // consumers may enqueue operations on any stream immediately.
+            iface[ "stream" ] = nb::none();
+            return iface;
+         },
+         "CUDA Array Interface v3 dict. WARNING: exposes a raw device pointer; "
+         "the returned dict does not keep this array alive and read_only is advisory." );
+   }
+
+   if constexpr( ! std::is_same_v< DeviceType, TNL::Devices::GPU > ) {
+      array
+         .def(
+            "forElements",
+            []( ArrayType& self, IndexType begin, IndexType end, const nb::callable& f )
+            {
+               check_array_range( self.getSize(), begin, end );
+               if( end == 0 )
+                  end = self.getSize();
+               for( IndexType i = begin; i < end; ++i )
+                  f( i );
+            },
+            nb::arg( "begin" ),
+            nb::arg( "end" ),
+            nb::arg( "f" ),
+            "Evaluates the function ``f`` for elements with indices in [begin, end). "
+            "The function is called as ``f(i)`` where *i* is the element index. "
+            "If *end* is 0, it defaults to the array size." )
+         .def(
+            "forAllElements",
+            []( ArrayType& self, const nb::callable& f )
+            {
+               nb::object self_py = nb::find( self );
+               if( ! self_py )
+                  self_py = nb::cast( &self, nb::rv_policy::reference );
+               self_py.attr( "forElements" )( 0, 0, f );
+            },
+            nb::arg( "f" ),
+            "Evaluates the function ``f`` for all elements of the array. "
+            "The function is called as ``f(i)`` where *i* is the element index." );
+   }
+   if constexpr( std::is_same_v< DeviceType, TNL::Devices::Cuda > ) {
+      array
+         .def(
+            "forElements",
+            []( ArrayType& self, IndexType begin, IndexType end, nb::object kernel )
+            {
+               nb::object self_py = nb::find( self );
+               if( ! self_py )
+                  self_py = nb::cast( &self, nb::rv_policy::reference );
+               nb::object launch = nb::module_::import_( "pytnl.cuda_kernels" ).attr( "launch_array_for_elements" );
+               launch( self_py, begin, end, kernel );
+            },
+            nb::arg( "begin" ),
+            nb::arg( "end" ),
+            nb::arg( "kernel" ),
+            "Evaluates the function ``kernel`` for elements with indices in [begin, end). "
+            "Accepts a CompiledDeviceFunc (from @compile_device_func) or a raw @cuda.jit kernel." )
+         .def(
+            "forAllElements",
+            []( ArrayType& self, nb::object kernel )
+            {
+               nb::object self_py = nb::find( self );
+               if( ! self_py )
+                  self_py = nb::cast( &self, nb::rv_policy::reference );
+               self_py.attr( "forElements" )( 0, 0, kernel );
+            },
+            nb::arg( "kernel" ),
+            "Evaluates the function ``kernel`` for all elements of the array. "
+            "Accepts a CompiledDeviceFunc (from @compile_device_func) or a raw @cuda.jit kernel." );
    }
 
    def_indexing< ArrayType >( array );
