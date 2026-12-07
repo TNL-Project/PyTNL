@@ -6,6 +6,7 @@
 
 #include "indexing.h"
 #include "vector_operators.h"
+#include "vector_functions.h"
 
 template< typename ArrayType, typename VectorType >
 void
@@ -88,6 +89,8 @@ export_Vector( nb::module_& m, const char* name )
    else {
       // TODO: vector operations currently create a new vector - not usable for views
       def_vector_operators( vector );
+
+      def_vector_functions< VectorType >( m );
 
       // TODO: slicing should work for views too
       def_slice_indexing< VectorType >( vector );
