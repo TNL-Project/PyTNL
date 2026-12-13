@@ -5,6 +5,8 @@ import tempfile
 from importlib.util import find_spec
 from pathlib import Path
 
+from pytnl._matrices import readMtx
+
 from pytnl._containers import Vector_int
 from pytnl.containers import Vector
 from pytnl.devices import Cuda, Host
@@ -135,6 +137,14 @@ def demo_save_load_equality() -> None:
     nequal = csr != csr1
     print(f"equal: {equal}, not equal: {nequal}")
 
+def demo_read_mtx(filename: Path) -> None:
+
+    csr = CSR()
+    readMtx(str(filename), csr)
+
+    print(f"Read matrix from {filename}:")
+    print_matrix("CSR", csr)
+
 
 def demo_copy_sparse_matrix() -> None:
     """Convert a CSR matrix to Ellpack and back via copySparseMatrix."""
@@ -240,6 +250,7 @@ def demo_complex_matrix() -> None:
 def main() -> None:
     demo_coordinate_construction()
     demo_save_load_equality()
+    demo_read_mtx(Path(__file__).with_name("bcsstk01.mtx"))
     demo_copy_sparse_matrix()
     demo_complex_matrix()
 
