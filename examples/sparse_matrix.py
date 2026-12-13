@@ -5,9 +5,10 @@ import tempfile
 from importlib.util import find_spec
 from pathlib import Path
 
-from pytnl._matrices import readMtx
-
 from pytnl._containers import Vector_int
+
+from pytnl._matrices import readMtx, writeEps
+
 from pytnl.containers import Vector
 from pytnl.devices import Cuda, Host
 from pytnl.matrices import SparseMatrix, copySparseMatrix, formats
@@ -145,6 +146,14 @@ def demo_read_mtx(filename: Path) -> None:
     print(f"Read matrix from {filename}:")
     print_matrix("CSR", csr)
 
+def demo_write_eps(filename: Path) -> None:
+    csr = CSR()
+    readMtx(str(filename), csr)
+
+    eps_filename = str(filename.with_suffix(".eps"))
+    writeEps(eps_filename, csr)
+    print(f"Written matrix to {eps_filename}")
+
 
 def demo_copy_sparse_matrix() -> None:
     """Convert a CSR matrix to Ellpack and back via copySparseMatrix."""
@@ -251,6 +260,7 @@ def main() -> None:
     demo_coordinate_construction()
     demo_save_load_equality()
     demo_read_mtx(Path(__file__).with_name("bcsstk01.mtx"))
+    demo_write_eps(Path(__file__).with_name("bcsstk01.mtx"))
     demo_copy_sparse_matrix()
     demo_complex_matrix()
 

@@ -10,6 +10,7 @@
 #include <TNL/Matrices/SparseOperations.h>
 
 #include <TNL/Matrices/MatrixReader.h>
+#include <TNL/Matrices/MatrixWriter.h>
 
 #include "DenseMatrix.h"
 #include "SparseMatrix.h"
@@ -233,6 +234,10 @@ NB_MODULE( _matrices, m )
    m.def( "readMtx", []( const std::string& fileName, Sparse_CSR< RealType >& matrix )
    {
       TNL::Matrices::MatrixReader< Sparse_CSR< RealType > >::readMtx( fileName, matrix );
+   } );
+   m.def( "writeEps", []( const std::string& fileName, const Sparse_CSR< RealType >& matrix )
+   {
+      TNL::Matrices::MatrixWriter< Sparse_CSR< RealType > >::writeEps( fileName, matrix );
    } );
 
    // import depending modules
