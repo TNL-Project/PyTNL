@@ -37,7 +37,8 @@ dev = [
 ]
 docs = ["mkdocs", "mkdocs-material"]
 examples = [
-    "numba" # not available on Alpine (musl) — llvmlite has no musllinux wheels
+    "numba", # not available on Alpine (musl) — llvmlite has no musllinux wheels
+    "matplotlib"
 ]
 
 [build-system]
