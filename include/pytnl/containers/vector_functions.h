@@ -18,4 +18,12 @@ def_vector_functions( nb::module_& m )
             return VectorType( TNL::sign( v ) );
          } );
    }
+   if constexpr( std::is_floating_point_v< RealType > ) {
+      m.def(
+         "sin",
+         []( const VectorType& v )
+         {
+            return VectorType( TNL::sin( v ) );
+         } );
+   }
 }
