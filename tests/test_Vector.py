@@ -661,3 +661,28 @@ def test_ceil(vector_type: type[Vreal], data: st.DataObject) -> None:
     assert isinstance(v2, vector_type)
     for i in range(v.getSize()):
         assert v2[i] == math.ceil(v[i])
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_sign(vector_type: type[Vreal], data: st.DataObject) -> None:
+    v = data.draw(vector_strategy(vector_type))
+    v2 = pytnl._containers.sign(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        if v[i] < 0:
+            assert v2[i] == -1
+        elif v[i] > 0:
+            assert v2[i] == 1
+        else:
+            assert v2[i] == 0
+
+
+@pytest.mark.parametrize("vector_type", [pytnl._containers.Vector_float])
+@given(data=st.data())
+def test_sin(vector_type: type[pytnl._containers.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(vector_strategy(vector_type))
+    v2 = pytnl._containers.sin(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.sin(v[i]))
