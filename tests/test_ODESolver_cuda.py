@@ -43,7 +43,7 @@ def _setup_heat_equation(
     return u_cpu, u_cuda, rhs, tau, output_time_step, final_t
 
 
-def _solve_heat_equation(method: type, adaptive: float | None = None) -> tuple[Any, Any, Any, Any]:
+def _solve_heat_equation(method: type, adaptive: float | None = None) -> tuple[Any, Any, Any, Any, float]:
     u_cpu, u_cuda, rhs, tau, output_time_step, final_t = _setup_heat_equation()
 
     solver_cpu = ODESolver[method]()
@@ -51,15 +51,24 @@ def _solve_heat_equation(method: type, adaptive: float | None = None) -> tuple[A
     solver_cpu.setTime(0.0)
     if adaptive is not None:
         solver_cpu.setAdaptivity(adaptive)
+        # Cap the adaptive time step at 3x its initial value: the step can grow
+        # (exercising adaptivity) while both devices still take the same
+        # sequence. Without the cap, last-bit differences in the CPU and CUDA
+        # error estimates can lead to different (yet equally valid) adaptive
+        # step sequences and results.
+        solver_cpu.setMaxTau(3 * tau)
 
     solver_cuda = ODESolver[method, devices.Cuda]()
     solver_cuda.setTau(tau)
     solver_cuda.setTime(0.0)
     if adaptive is not None:
         solver_cuda.setAdaptivity(adaptive)
+        solver_cuda.setMaxTau(3 * tau)
 
+    step = 0
     while solver_cpu.getTime() < final_t:
-        stop_time = min(solver_cpu.getTime() + output_time_step, final_t)
+        step += 1
+        stop_time = min(step * output_time_step, final_t)
         solver_cpu.setStopTime(stop_time)
         solver_cuda.setStopTime(stop_time)
 
@@ -68,13 +77,13 @@ def _solve_heat_equation(method: type, adaptive: float | None = None) -> tuple[A
         if not solver_cuda.solve(u_cuda, rhs):
             raise RuntimeError(f"CUDA solver {method.__name__} did not converge")
 
-    return solver_cpu, solver_cuda, u_cpu, u_cuda
+    return solver_cpu, solver_cuda, u_cpu, u_cuda, tau
 
 
 @pytest.mark.parametrize("method", NON_ADAPTIVE_METHODS)
 def test_heat_equation_non_adaptive(method: type) -> None:
     """CUDA vs CPU comparison for non-adaptive methods — verifies identical results."""
-    solver_cpu, solver_cuda, u_cpu, u_cuda = _solve_heat_equation(method)
+    solver_cpu, solver_cuda, u_cpu, u_cuda, _ = _solve_heat_equation(method)
 
     assert solver_cpu.getTime() == solver_cpu.getStopTime()
     assert solver_cuda.getTime() == solver_cuda.getStopTime()
@@ -90,10 +99,12 @@ def test_heat_equation_non_adaptive(method: type) -> None:
 @pytest.mark.parametrize("method", ADAPTIVE_METHODS)
 def test_heat_equation_adaptive(method: type) -> None:
     """CUDA vs CPU comparison for adaptive methods — verifies identical results."""
-    solver_cpu, solver_cuda, u_cpu, u_cuda = _solve_heat_equation(method, adaptive=0.001)
+    solver_cpu, solver_cuda, u_cpu, u_cuda, tau = _solve_heat_equation(method, adaptive=0.001)
 
     assert solver_cpu.getTime() == solver_cpu.getStopTime()
     assert solver_cuda.getTime() == solver_cuda.getStopTime()
+    assert solver_cpu.getTau() == pytest.approx(3 * tau)
+    assert solver_cuda.getTau() == pytest.approx(3 * tau)
 
     n = u_cpu.getSize()
     max_diff = max(abs(u_cpu[i] - u_cuda[i]) for i in range(n))
