@@ -5,7 +5,8 @@
 
 import copy
 import math
-from collections.abc import Collection
+import sys
+from collections.abc import Callable, Collection
 from typing import TYPE_CHECKING, TypeVar, cast
 
 import pytest
@@ -59,6 +60,11 @@ def create_vector(data: Collection[int | float | complex], vector_type: type[V])
     return v
 
 
+def call_unchecked(func: Callable[..., object], *args: object) -> object:
+    """Call a container function bypassing static typing checks, e.g. to verify runtime dispatch errors."""
+    return func(*args)
+
+
 # ----------------------
 # Hypothesis Strategies
 # ----------------------
@@ -76,6 +82,14 @@ def complex_numbers(draw: st.DrawFn) -> complex:
     return complex(real, imag)
 
 
+@st.composite
+def bounded_complex_numbers(draw: st.DrawFn, max_abs: float) -> complex:
+    """Generate a complex number with both components bounded by the given magnitude."""
+    real = draw(st.floats(min_value=-max_abs, max_value=max_abs, allow_nan=False, allow_infinity=False))
+    imag = draw(st.floats(min_value=-max_abs, max_value=max_abs, allow_nan=False, allow_infinity=False))
+    return complex(real, imag)
+
+
 def element_strategy(vector_type: type[V]) -> st.SearchStrategy[int | float | complex]:
     """Return appropriate data strategy for the given vector type."""
     if vector_type.ValueType is int:
@@ -85,6 +99,24 @@ def element_strategy(vector_type: type[V]) -> st.SearchStrategy[int | float | co
         return st.floats(allow_nan=False, allow_infinity=False)
     else:
         return complex_numbers()
+
+
+def real_element_strategy(vector_type: type[Vreal]) -> st.SearchStrategy[int | float]:
+    """Return appropriate data strategy for the given real vector type, narrowed for tests parametrized only over real vector types."""
+    if vector_type.ValueType is int:
+        return st.integers(min_value=-(2**31), max_value=2**31)
+    else:
+        return st.floats(allow_nan=False, allow_infinity=False)
+
+
+def bounded_element_strategy(vector_type: type[V], max_abs: float) -> st.SearchStrategy[int | float | complex]:
+    """Return a bounded data strategy for the given vector type, to keep sums, products and norms well within the numeric limits."""
+    if vector_type.ValueType is int:
+        return st.integers(min_value=-int(max_abs), max_value=int(max_abs))
+    elif vector_type.ValueType is float:
+        return st.floats(min_value=-max_abs, max_value=max_abs, allow_nan=False, allow_infinity=False)
+    else:
+        return bounded_complex_numbers(max_abs)
 
 
 @st.composite
@@ -108,6 +140,13 @@ def vector_scalar_strategy(draw: st.DrawFn, vector_type: type[V]) -> tuple[V, in
     v = draw(vector_strategy(vector_type))
     s = draw(element_strategy(vector_type))
     return v, s
+
+
+@st.composite
+def bounded_float_vector_strategy(draw: st.DrawFn, min_value: float, max_value: float) -> _containers_cuda.Vector_float:
+    """Generate a Vector_float with elements from the given interval, for functions with a restricted mathematical domain."""
+    data = draw(st.lists(st.floats(min_value=min_value, max_value=max_value, allow_nan=False, allow_infinity=False), max_size=20))
+    return create_vector(data, _containers_cuda.Vector_float)
 
 
 # ----------------------
@@ -674,3 +713,552 @@ def test_ceil(vector_type: type[Vreal], data: st.DataObject) -> None:
     assert isinstance(v2, vector_type)
     for i in range(v.getSize()):
         assert v2[i] == math.ceil(v[i])
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_sign(vector_type: type[Vreal], data: st.DataObject) -> None:
+    v = data.draw(vector_strategy(vector_type))
+    v2 = pytnl.containers.sign(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        if v[i] < 0:
+            assert v2[i] == -1
+        elif v[i] > 0:
+            assert v2[i] == 1
+        else:
+            assert v2[i] == 0
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_minimum(vector_type: type[Vreal], data: st.DataObject) -> None:
+    v1, v2 = data.draw(vector_pair_strategy(vector_type))
+    v3 = pytnl.containers.minimum(v1, v2)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    assert isinstance(v3, vector_type)
+    for i in range(v1.getSize()):
+        assert v3[i] == min(v1[i], v2[i])
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_maximum(vector_type: type[Vreal], data: st.DataObject) -> None:
+    v1, v2 = data.draw(vector_pair_strategy(vector_type))
+    v3 = pytnl.containers.maximum(v1, v2)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    assert isinstance(v3, vector_type)
+    for i in range(v1.getSize()):
+        assert v3[i] == max(v1[i], v2[i])
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_minimum_scalar(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), max_size=20))
+    v = create_vector(elements, vector_type)
+    scalar = data.draw(real_element_strategy(vector_type))
+    v_left = cast(Vreal, call_unchecked(pytnl.containers.minimum, v, scalar))
+    v_right = cast(Vreal, call_unchecked(pytnl.containers.minimum, scalar, v))
+    assert isinstance(v_left, vector_type)
+    assert isinstance(v_right, vector_type)
+    for i in range(v.getSize()):
+        assert v_left[i] == min(v[i], scalar)
+        assert v_right[i] == min(scalar, v[i])
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_maximum_scalar(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), max_size=20))
+    v = create_vector(elements, vector_type)
+    scalar = data.draw(real_element_strategy(vector_type))
+    v_left = cast(Vreal, call_unchecked(pytnl.containers.maximum, v, scalar))
+    v_right = cast(Vreal, call_unchecked(pytnl.containers.maximum, scalar, v))
+    assert isinstance(v_left, vector_type)
+    assert isinstance(v_right, vector_type)
+    for i in range(v.getSize()):
+        assert v_left[i] == max(v[i], scalar)
+        assert v_right[i] == max(scalar, v[i])
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_sin(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-10.0, 10.0))
+    v2 = pytnl.containers.sin(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.sin(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_cos(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-10.0, 10.0))
+    v2 = pytnl.containers.cos(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.cos(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_tan(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-10.0, 10.0))
+    v2 = pytnl.containers.tan(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.tan(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_asin(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-1.0, 1.0))
+    v2 = pytnl.containers.asin(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.asin(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_acos(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-1.0, 1.0))
+    v2 = pytnl.containers.acos(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.acos(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_atan(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-10.0, 10.0))
+    v2 = pytnl.containers.atan(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.atan(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_sinh(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-5.0, 5.0))
+    v2 = pytnl.containers.sinh(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.sinh(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_cosh(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-5.0, 5.0))
+    v2 = pytnl.containers.cosh(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.cosh(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_tanh(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-5.0, 5.0))
+    v2 = pytnl.containers.tanh(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.tanh(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_asinh(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-10.0, 10.0))
+    v2 = pytnl.containers.asinh(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.asinh(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_acosh(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(1.0, 10.0))
+    v2 = pytnl.containers.acosh(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.acosh(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_atanh(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-0.99, 0.99))
+    v2 = pytnl.containers.atanh(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.atanh(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_exp(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-10.0, 10.0))
+    v2 = pytnl.containers.exp(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.exp(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_log(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(1e-6, 1e6))
+    v2 = pytnl.containers.log(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.log(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_log10(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(1e-6, 1e6))
+    v2 = pytnl.containers.log10(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.log10(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_log2(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(1e-6, 1e6))
+    v2 = pytnl.containers.log2(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.log2(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_sqrt(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(0.0, 100.0))
+    v2 = pytnl.containers.sqrt(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.sqrt(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_cbrt(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(-100.0, 100.0))
+    v2 = pytnl.containers.cbrt(v)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.cbrt(v[i]))
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_float])
+@given(data=st.data())
+def test_pow(vector_type: type[_containers_cuda.Vector_float], data: st.DataObject) -> None:
+    v = data.draw(bounded_float_vector_strategy(0.0, 10.0))
+    exponent = data.draw(st.floats(min_value=0.5, max_value=3.0, allow_nan=False, allow_infinity=False))
+    v2 = pytnl.containers.pow(v, exponent)
+    assert isinstance(v2, vector_type)
+    for i in range(v.getSize()):
+        assert v2[i] == pytest.approx(math.pow(v[i], exponent))
+
+
+# Vertical functions (reductions returning a scalar or an index)
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_min(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), min_size=1, max_size=20))
+    v = create_vector(elements, vector_type)
+    assert pytnl.containers.min(v) == min(elements)
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_max(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), min_size=1, max_size=20))
+    v = create_vector(elements, vector_type)
+    assert pytnl.containers.max(v) == max(elements)
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_argMin(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), min_size=1, max_size=20))
+    v = create_vector(elements, vector_type)
+    expected_value = min(elements)
+    value, index = pytnl.containers.argMin(v)
+    assert value == expected_value
+    assert index == elements.index(expected_value)
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_argMax(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), min_size=1, max_size=20))
+    v = create_vector(elements, vector_type)
+    expected_value = max(elements)
+    value, index = pytnl.containers.argMax(v)
+    assert value == expected_value
+    assert index == elements.index(expected_value)
+
+
+@pytest.mark.parametrize("vector_type", vector_types)
+@given(data=st.data())
+def test_sum(vector_type: type[V], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(bounded_element_strategy(vector_type, 10.0), max_size=20))
+    v = create_vector(elements, vector_type)
+    if vector_type.ValueType is int:
+        assert pytnl.containers.sum(v) == sum(elements)
+    else:
+        assert pytnl.containers.sum(v) == pytest.approx(sum(elements))
+
+
+@pytest.mark.parametrize("vector_type", vector_types)
+@given(data=st.data())
+def test_product(vector_type: type[V], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(bounded_element_strategy(vector_type, 2.0), max_size=20))
+    v = create_vector(elements, vector_type)
+    # mypy cannot resolve the math.prod overload for mixed int, float and complex element types
+    expected = math.prod(elements)  # type: ignore[arg-type]
+    if vector_type.ValueType is int:
+        assert pytnl.containers.product(v) == expected
+    else:
+        assert pytnl.containers.product(v) == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("vector_type", vector_types)
+@given(data=st.data())
+def test_dot(vector_type: type[V], data: st.DataObject) -> None:
+    elements1 = data.draw(st.lists(bounded_element_strategy(vector_type, 10.0), max_size=20))
+    elements2 = data.draw(st.lists(bounded_element_strategy(vector_type, 10.0), min_size=len(elements1), max_size=len(elements1)))
+    v1 = create_vector(elements1, vector_type)
+    v2 = create_vector(elements2, vector_type)
+    if vector_type.ValueType is complex:
+        # dot product of complex vectors is Hermitian: sum(conj(a_i) * b_i)
+        expected = sum(x.conjugate() * y for x, y in zip(elements1, elements2))
+    else:
+        expected = sum(x * y for x, y in zip(elements1, elements2))
+    # pyright cannot correlate the two TypeVar arguments with the per-type overloads
+    result = pytnl.containers.dot(v1, v2)  # pyright: ignore[reportCallIssue, reportArgumentType]
+    if vector_type.ValueType is int:
+        assert result == expected
+    elif vector_type.ValueType is complex:
+        assert isinstance(result, complex)
+        assert result == pytest.approx(expected)
+    else:
+        assert result == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("vector_type", vector_types)
+@given(data=st.data())
+def test_maxNorm(vector_type: type[V], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(bounded_element_strategy(vector_type, 10.0), min_size=1, max_size=20))
+    v = create_vector(elements, vector_type)
+    expected = max(abs(x) for x in elements)
+    if vector_type.ValueType is int:
+        assert pytnl.containers.maxNorm(v) == expected
+    else:
+        result = pytnl.containers.maxNorm(v)
+        assert isinstance(result, float)
+        assert result == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("vector_type", vector_types)
+@given(data=st.data())
+def test_l1Norm(vector_type: type[V], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(bounded_element_strategy(vector_type, 10.0), max_size=20))
+    v = create_vector(elements, vector_type)
+    expected = sum(abs(x) for x in elements)
+    if vector_type.ValueType is int:
+        assert pytnl.containers.l1Norm(v) == expected
+    else:
+        result = pytnl.containers.l1Norm(v)
+        assert isinstance(result, float)
+        assert result == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("vector_type", vector_types)
+@given(data=st.data())
+def test_l2Norm(vector_type: type[V], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(bounded_element_strategy(vector_type, 10.0), max_size=20))
+    v = create_vector(elements, vector_type)
+    expected = math.sqrt(sum(abs(x) ** 2 for x in elements))
+    result = pytnl.containers.l2Norm(v)
+    assert isinstance(result, float)
+    assert result == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("p", [1.0, 2.0, 3.0])
+@pytest.mark.parametrize("vector_type", vector_types)
+@given(data=st.data())
+def test_lpNorm(vector_type: type[V], p: float, data: st.DataObject) -> None:
+    elements = data.draw(st.lists(bounded_element_strategy(vector_type, 10.0), max_size=20))
+    v = create_vector(elements, vector_type)
+    expected = sum(abs(x) ** p for x in elements) ** (1.0 / p)
+    result = pytnl.containers.lpNorm(v, p)
+    assert isinstance(result, float)
+    assert result == pytest.approx(expected)
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_all(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), max_size=20))
+    v = create_vector(elements, vector_type)
+    assert pytnl.containers.all(v) == all(x != 0 for x in elements)
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_any(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), max_size=20))
+    v = create_vector(elements, vector_type)
+    assert pytnl.containers.any(v) == any(x != 0 for x in elements)
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+@given(data=st.data())
+def test_argAny(vector_type: type[Vreal], data: st.DataObject) -> None:
+    elements = data.draw(st.lists(real_element_strategy(vector_type), max_size=20))
+    v = create_vector(elements, vector_type)
+    found, index = pytnl.containers.argAny(v)
+    first_nonzero = next((i for i, x in enumerate(elements) if x != 0), None)
+    if first_nonzero is not None:
+        assert found is True
+        assert index == first_nonzero
+    else:
+        assert found is False
+
+
+# ----------------------
+# Empty-vector identities
+# ----------------------
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+def test_empty_real_functions(vector_type: type[Vreal]) -> None:
+    v = vector_type()
+    if vector_type.ValueType is int:
+        max_value: int | float = 2**63 - 1
+        min_value: int | float = -(2**63)
+    else:
+        max_value = sys.float_info.max
+        min_value = -sys.float_info.max
+    assert pytnl.containers.min(v) == max_value
+    assert pytnl.containers.max(v) == min_value
+    assert pytnl.containers.argMin(v) == (max_value, 0)
+    assert pytnl.containers.argMax(v) == (min_value, 0)
+    assert pytnl.containers.all(v) is True
+    assert pytnl.containers.any(v) is False
+    assert pytnl.containers.argAny(v) == (False, 0)
+    assert pytnl.containers.sum(v) == 0
+    assert pytnl.containers.product(v) == 1
+    assert call_unchecked(pytnl.containers.dot, v, v) == 0
+    assert pytnl.containers.maxNorm(v) == min_value
+    assert pytnl.containers.l1Norm(v) == 0
+    assert pytnl.containers.l2Norm(v) == 0.0
+    for p in (1.0, 2.0, 3.0):
+        assert pytnl.containers.lpNorm(v, p) == 0.0
+
+
+@pytest.mark.parametrize("vector_type", [_containers_cuda.Vector_complex])
+def test_empty_complex_functions(vector_type: type[_containers_cuda.Vector_complex]) -> None:
+    v = vector_type()
+    assert pytnl.containers.sum(v) == 0j
+    assert pytnl.containers.product(v) == 1 + 0j
+    assert call_unchecked(pytnl.containers.dot, v, v) == 0j
+    assert pytnl.containers.maxNorm(v) == -sys.float_info.max
+    assert pytnl.containers.l1Norm(v) == 0.0
+    assert pytnl.containers.l2Norm(v) == 0.0
+    for p in (1.0, 2.0, 3.0):
+        assert pytnl.containers.lpNorm(v, p) == 0.0
+
+
+# ----------------------
+# Function dispatch errors
+# ----------------------
+
+
+def test_function_dispatch_errors() -> None:
+    float_view = _containers_cuda.Vector_float(2).getView()
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.containers.sin, 1)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.containers.min, _containers_cuda.Vector_complex(2))
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.containers.sin, float_view)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.containers.minimum, _containers_cuda.Vector_int(2), _containers_cuda.Vector_float(2))
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.containers.dot, _containers_cuda.Vector_int(2), _containers_cuda.Vector_float(2))
+
+
+def test_function_dispatch_mixed_device() -> None:
+    host = pytnl.containers.Vector[float](2)
+    cuda = _containers_cuda.Vector_float(2)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.containers.minimum, host, cuda)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.containers.maximum, host, cuda)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.containers.dot, host, cuda)
+
+
+# ----------------------
+# Binary function size mismatches
+# ----------------------
+
+
+@pytest.mark.parametrize("vector_type", real_vector_types)
+def test_minmax_size_mismatch(vector_type: type[Vreal]) -> None:
+    v1 = vector_type(2)
+    v2 = vector_type(3)
+    with pytest.raises(RuntimeError, match="different sizes"):
+        call_unchecked(pytnl.containers.minimum, v1, v2)
+    with pytest.raises(RuntimeError, match="different sizes"):
+        call_unchecked(pytnl.containers.maximum, v1, v2)
+
+
+@pytest.mark.parametrize("vector_type", vector_types)
+def test_dot_size_mismatch(vector_type: type[V]) -> None:
+    v1 = vector_type(2)
+    v2 = vector_type(3)
+    with pytest.raises(RuntimeError, match="different sizes"):
+        call_unchecked(pytnl.containers.dot, v1, v2)
+
+
+# ----------------------
+# Deterministic ties and large vectors
+# ----------------------
+
+
+def test_ties_and_argany() -> None:
+    v = create_vector([2.0, 1.0, 1.0, 3.0, 3.0], _containers_cuda.Vector_float)
+    assert pytnl.containers.argMin(v) == (1.0, 1)
+    assert pytnl.containers.argMax(v) == (3.0, 3)
+    nonzero = create_vector([0.0, 0.0, 5.0, 7.0], _containers_cuda.Vector_float)
+    assert pytnl.containers.argAny(nonzero) == (True, 2)
+
+
+def test_large_vector_reductions() -> None:
+    size = 1000
+    elements = [float(i) for i in range(size)]
+    v = create_vector(elements, _containers_cuda.Vector_float)
+    assert pytnl.containers.min(v) == 0.0
+    assert pytnl.containers.max(v) == float(size - 1)
+    assert pytnl.containers.argMin(v) == (0.0, 0)
+    assert pytnl.containers.argMax(v) == (float(size - 1), size - 1)
+    assert pytnl.containers.sum(v) == pytest.approx(sum(elements))
+    assert call_unchecked(pytnl.containers.dot, v, v) == pytest.approx(sum(x * x for x in elements))
+    assert pytnl.containers.all(v) is False
+    assert pytnl.containers.any(v) is True

@@ -1,6 +1,8 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Any, Literal, overload
+import importlib
+from collections.abc import Callable
+from typing import TYPE_CHECKING, Any, Literal, Protocol, Self, cast, overload
 
 import pytnl._containers
 import pytnl._meta
@@ -24,6 +26,42 @@ __all__ = [
     "StaticVector",
     "Vector",
     "VectorView",
+    "acos",
+    "acosh",
+    "all",
+    "any",
+    "argAny",
+    "argMax",
+    "argMin",
+    "asin",
+    "asinh",
+    "atan",
+    "atanh",
+    "cbrt",
+    "cos",
+    "cosh",
+    "dot",
+    "exp",
+    "l1Norm",
+    "l2Norm",
+    "log",
+    "log2",
+    "log10",
+    "lpNorm",
+    "max",
+    "maxNorm",
+    "maximum",
+    "min",
+    "minimum",
+    "pow",
+    "product",
+    "sign",
+    "sin",
+    "sinh",
+    "sqrt",
+    "sum",
+    "tan",
+    "tanh",
 ]
 
 
@@ -1223,3 +1261,420 @@ class DistributedNDArray(metaclass=_DistributedNDArrayMeta):
     - `DistributedNDArray[2, int, devices.Cuda]` → `_containers_cuda.DistributedNDArray_2_int`
     - `DistributedNDArray[2, float, devices.Host]` → `_containers.DistributedNDArray_2_float`
     """
+
+
+# Vector functions dispatched to the Host or CUDA module according to the module of the vector argument.
+
+
+# CUDA vectors are matched structurally to avoid referring to the optional CUDA module in public
+# annotations: host-only type checking does not resolve that module. The `__cuda_array_interface__`
+# property restricts matching to CUDA-visible types, the mutable element accessors make the value
+# type invariant so that int/float/complex vectors remain distinct, and `__neg__` restricts matching
+# to owning vector classes (excluding arrays, views, and distributed vectors).
+class _CudaIntVector(Protocol):
+    @property
+    def __cuda_array_interface__(self) -> object: ...
+    def getElement(self, i: int) -> int: ...
+    def setElement(self, i: int, value: int) -> None: ...
+    def __neg__(self) -> Self: ...
+
+
+class _CudaFloatVector(Protocol):
+    @property
+    def __cuda_array_interface__(self) -> object: ...
+    def getElement(self, i: int) -> float: ...
+    def setElement(self, i: int, value: float) -> None: ...
+    def __neg__(self) -> Self: ...
+
+
+class _CudaComplexVector(Protocol):
+    @property
+    def __cuda_array_interface__(self) -> object: ...
+    def getElement(self, i: int) -> complex: ...
+    def setElement(self, i: int, value: complex) -> None: ...
+    def __neg__(self) -> Self: ...
+
+
+type _IntVector = pytnl._containers.Vector_int | _CudaIntVector
+type _FloatVector = pytnl._containers.Vector_float | _CudaFloatVector
+type _ComplexVector = pytnl._containers.Vector_complex | _CudaComplexVector
+type _RealVector = _IntVector | _FloatVector
+type _ScalarVector = _RealVector | _ComplexVector
+
+
+def _dispatch_vector_function(name: str, *args: object) -> object:
+    """Dispatch a vector function to the Host or CUDA module according to the vector argument."""
+    module: object
+    for arg in args:
+        module_name = type(arg).__module__
+        if module_name == pytnl._containers.__name__:
+            module = pytnl._containers
+            break
+        if module_name == f"{pytnl._containers.__name__}_cuda":
+            module = importlib.import_module(module_name)
+            break
+    else:
+        arg_types = ", ".join(type(arg).__name__ for arg in args)
+        raise TypeError(f"No supported vector argument for '{name}': ({arg_types})")
+    function = cast(Callable[..., object], getattr(module, name))
+    return function(*args)
+
+
+@overload
+def minimum(arg0: pytnl._containers.Vector_int, arg1: pytnl._containers.Vector_int, /) -> pytnl._containers.Vector_int: ...
+
+
+@overload
+def minimum(arg0: pytnl._containers.Vector_float, arg1: pytnl._containers.Vector_float, /) -> pytnl._containers.Vector_float: ...
+
+
+@overload
+def minimum(arg0: pytnl._containers.Vector_int, arg1: int, /) -> pytnl._containers.Vector_int: ...
+
+
+@overload
+def minimum(arg0: pytnl._containers.Vector_float, arg1: float, /) -> pytnl._containers.Vector_float: ...
+
+
+@overload
+def minimum(arg0: int, arg1: pytnl._containers.Vector_int, /) -> pytnl._containers.Vector_int: ...
+
+
+@overload
+def minimum(arg0: float, arg1: pytnl._containers.Vector_float, /) -> pytnl._containers.Vector_float: ...
+
+
+@overload
+def minimum[T: _CudaIntVector](arg0: T, arg1: T, /) -> T: ...
+
+
+@overload
+def minimum[T: _CudaFloatVector](arg0: T, arg1: T, /) -> T: ...
+
+
+@overload
+def minimum[T: _CudaIntVector](arg0: T, arg1: int, /) -> T: ...
+
+
+@overload
+def minimum[T: _CudaFloatVector](arg0: T, arg1: float, /) -> T: ...
+
+
+@overload
+def minimum[T: _CudaIntVector](arg0: int, arg1: T, /) -> T: ...
+
+
+@overload
+def minimum[T: _CudaFloatVector](arg0: float, arg1: T, /) -> T: ...
+
+
+def minimum(arg0: object, arg1: object, /) -> object:
+    """Return the element-wise minimum of two vectors or a vector and a scalar (real vector types only)."""
+    return _dispatch_vector_function("minimum", arg0, arg1)
+
+
+@overload
+def maximum(arg0: pytnl._containers.Vector_int, arg1: pytnl._containers.Vector_int, /) -> pytnl._containers.Vector_int: ...
+
+
+@overload
+def maximum(arg0: pytnl._containers.Vector_float, arg1: pytnl._containers.Vector_float, /) -> pytnl._containers.Vector_float: ...
+
+
+@overload
+def maximum(arg0: pytnl._containers.Vector_int, arg1: int, /) -> pytnl._containers.Vector_int: ...
+
+
+@overload
+def maximum(arg0: pytnl._containers.Vector_float, arg1: float, /) -> pytnl._containers.Vector_float: ...
+
+
+@overload
+def maximum(arg0: int, arg1: pytnl._containers.Vector_int, /) -> pytnl._containers.Vector_int: ...
+
+
+@overload
+def maximum(arg0: float, arg1: pytnl._containers.Vector_float, /) -> pytnl._containers.Vector_float: ...
+
+
+@overload
+def maximum[T: _CudaIntVector](arg0: T, arg1: T, /) -> T: ...
+
+
+@overload
+def maximum[T: _CudaFloatVector](arg0: T, arg1: T, /) -> T: ...
+
+
+@overload
+def maximum[T: _CudaIntVector](arg0: T, arg1: int, /) -> T: ...
+
+
+@overload
+def maximum[T: _CudaFloatVector](arg0: T, arg1: float, /) -> T: ...
+
+
+@overload
+def maximum[T: _CudaIntVector](arg0: int, arg1: T, /) -> T: ...
+
+
+@overload
+def maximum[T: _CudaFloatVector](arg0: float, arg1: T, /) -> T: ...
+
+
+def maximum(arg0: object, arg1: object, /) -> object:
+    """Return the element-wise maximum of two vectors or a vector and a scalar (real vector types only)."""
+    return _dispatch_vector_function("maximum", arg0, arg1)
+
+
+def sign[T: _RealVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("sign", arg))
+
+
+@overload
+def min(arg: _IntVector, /) -> int: ...
+
+
+@overload
+def min(arg: _FloatVector, /) -> float: ...
+
+
+def min(arg: _RealVector, /) -> int | float:
+    """Return the minimum element. On an empty vector, returns the TNL numeric-limit identity (max value)."""
+    return cast(int | float, _dispatch_vector_function("min", arg))
+
+
+@overload
+def max(arg: _IntVector, /) -> int: ...
+
+
+@overload
+def max(arg: _FloatVector, /) -> float: ...
+
+
+def max(arg: _RealVector, /) -> int | float:
+    """Return the maximum element. On an empty vector, returns the TNL numeric-limit identity (lowest value)."""
+    return cast(int | float, _dispatch_vector_function("max", arg))
+
+
+@overload
+def argMin(arg: _IntVector, /) -> tuple[int, int]: ...
+
+
+@overload
+def argMin(arg: _FloatVector, /) -> tuple[float, int]: ...
+
+
+def argMin(arg: _RealVector, /) -> tuple[int, int] | tuple[float, int]:
+    """Return the (value, index) pair of the minimum element. On an empty vector, returns (numeric-limit identity, 0)."""
+    return cast(tuple[int, int] | tuple[float, int], _dispatch_vector_function("argMin", arg))
+
+
+@overload
+def argMax(arg: _IntVector, /) -> tuple[int, int]: ...
+
+
+@overload
+def argMax(arg: _FloatVector, /) -> tuple[float, int]: ...
+
+
+def argMax(arg: _RealVector, /) -> tuple[int, int] | tuple[float, int]:
+    """Return the (value, index) pair of the maximum element. On an empty vector, returns (numeric-limit identity, 0)."""
+    return cast(tuple[int, int] | tuple[float, int], _dispatch_vector_function("argMax", arg))
+
+
+def all(arg: _RealVector, /) -> bool:
+    """Return True if all elements are nonzero. An empty vector returns True (TNL identity)."""
+    return cast(bool, _dispatch_vector_function("all", arg))
+
+
+def any(arg: _RealVector, /) -> bool:
+    """Return True if any element is nonzero. An empty vector returns False (TNL identity)."""
+    return cast(bool, _dispatch_vector_function("any", arg))
+
+
+def argAny(arg: _RealVector, /) -> tuple[bool, int]:
+    """Return (found, index) for the first nonzero element. On an empty vector, returns (False, 0)."""
+    return cast(tuple[bool, int], _dispatch_vector_function("argAny", arg))
+
+
+def sin[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("sin", arg))
+
+
+def cos[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("cos", arg))
+
+
+def tan[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("tan", arg))
+
+
+def asin[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("asin", arg))
+
+
+def acos[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("acos", arg))
+
+
+def atan[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("atan", arg))
+
+
+def sinh[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("sinh", arg))
+
+
+def cosh[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("cosh", arg))
+
+
+def tanh[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("tanh", arg))
+
+
+def asinh[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("asinh", arg))
+
+
+def acosh[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("acosh", arg))
+
+
+def atanh[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("atanh", arg))
+
+
+def exp[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("exp", arg))
+
+
+def log[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("log", arg))
+
+
+def log10[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("log10", arg))
+
+
+def log2[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("log2", arg))
+
+
+def sqrt[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("sqrt", arg))
+
+
+def cbrt[T: _FloatVector](arg: T, /) -> T:
+    return cast(T, _dispatch_vector_function("cbrt", arg))
+
+
+def pow[T: _FloatVector](arg0: T, arg1: float, /) -> T:
+    return cast(T, _dispatch_vector_function("pow", arg0, arg1))
+
+
+@overload
+def sum(arg: _IntVector, /) -> int: ...
+
+
+@overload
+def sum(arg: _FloatVector, /) -> float: ...
+
+
+@overload
+def sum(arg: _ComplexVector, /) -> complex: ...
+
+
+def sum(arg: _ScalarVector, /) -> int | float | complex:
+    """Return the sum of elements (0 for an empty vector)."""
+    return cast(int | float | complex, _dispatch_vector_function("sum", arg))
+
+
+@overload
+def product(arg: _IntVector, /) -> int: ...
+
+
+@overload
+def product(arg: _FloatVector, /) -> float: ...
+
+
+@overload
+def product(arg: _ComplexVector, /) -> complex: ...
+
+
+def product(arg: _ScalarVector, /) -> int | float | complex:
+    """Return the product of elements (1 for an empty vector)."""
+    return cast(int | float | complex, _dispatch_vector_function("product", arg))
+
+
+@overload
+def dot(arg0: pytnl._containers.Vector_int, arg1: pytnl._containers.Vector_int, /) -> int: ...
+
+
+@overload
+def dot(arg0: pytnl._containers.Vector_float, arg1: pytnl._containers.Vector_float, /) -> float: ...
+
+
+@overload
+def dot(arg0: pytnl._containers.Vector_complex, arg1: pytnl._containers.Vector_complex, /) -> complex: ...
+
+
+@overload
+def dot(arg0: _CudaIntVector, arg1: _CudaIntVector, /) -> int: ...
+
+
+@overload
+def dot(arg0: _CudaFloatVector, arg1: _CudaFloatVector, /) -> float: ...
+
+
+@overload
+def dot(arg0: _CudaComplexVector, arg1: _CudaComplexVector, /) -> complex: ...
+
+
+def dot(arg0: object, arg1: object, /) -> object:
+    """Return the scalar product of two vectors; for complex vectors it is Hermitian. Empty vectors give zero."""
+    return _dispatch_vector_function("dot", arg0, arg1)
+
+
+@overload
+def maxNorm(arg: _IntVector, /) -> int: ...
+
+
+@overload
+def maxNorm(arg: _FloatVector, /) -> float: ...
+
+
+@overload
+def maxNorm(arg: _ComplexVector, /) -> float: ...
+
+
+def maxNorm(arg: _ScalarVector, /) -> int | float:
+    """Return the maximum absolute value. An empty vector returns TNL's numeric_limits::lowest() identity, not zero."""
+    return cast(int | float, _dispatch_vector_function("maxNorm", arg))
+
+
+@overload
+def l1Norm(arg: _IntVector, /) -> int: ...
+
+
+@overload
+def l1Norm(arg: _FloatVector, /) -> float: ...
+
+
+@overload
+def l1Norm(arg: _ComplexVector, /) -> float: ...
+
+
+def l1Norm(arg: _ScalarVector, /) -> int | float:
+    """Return the l1 norm (0 for an empty vector)."""
+    return cast(int | float, _dispatch_vector_function("l1Norm", arg))
+
+
+def l2Norm(arg: _ScalarVector, /) -> float:
+    """Return the l2 norm (0 for an empty vector)."""
+    return cast(float, _dispatch_vector_function("l2Norm", arg))
+
+
+def lpNorm(arg0: _ScalarVector, arg1: float, /) -> float:
+    """Return the lp norm (0 for an empty vector and finite p > 0)."""
+    return cast(float, _dispatch_vector_function("lpNorm", arg0, arg1))
