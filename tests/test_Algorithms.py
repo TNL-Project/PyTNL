@@ -58,6 +58,34 @@ real_pairs = pairs(owning_bool_types + owning_int_types + owning_float_types)
 int_pairs = pairs(owning_int_types)
 complex_pairs = pairs(owning_complex_types)
 
+# Input and output variants to test for out-of-place scans: the input may be the owning object,
+# its mutable view or its const view, the output must be mutable (const outputs are rejected)
+scan_variants = [
+    ("self", "self"),
+    ("self", "view"),
+    ("view", "self"),
+    ("view", "view"),
+    ("const_view", "self"),
+    ("const_view", "view"),
+]
+
+
+def scan_triples(owning_types: list[type[object]]) -> list[tuple[type[object], str, str]]:
+    return [(t, iv, ov) for t in owning_types for iv, ov in scan_variants]
+
+
+scan_scalar_triples = scan_triples(owning_bool_types + owning_int_types + owning_float_types + owning_complex_types)
+scan_real_triples = scan_triples(owning_bool_types + owning_int_types + owning_float_types)
+scan_int_triples = scan_triples(owning_int_types)
+
+# Variants to test for in-place scans: the array must be mutable
+mutable_variants = ["self", "view"]
+
+mutable_scalar_pairs = [(t, v) for t in owning_bool_types + owning_int_types + owning_float_types + owning_complex_types for v in mutable_variants]
+mutable_real_pairs = [(t, v) for t in owning_bool_types + owning_int_types + owning_float_types for v in mutable_variants]
+mutable_int_pairs = [(t, v) for t in owning_int_types for v in mutable_variants]
+mutable_complex_pairs = [(t, v) for t in owning_complex_types for v in mutable_variants]
+
 
 # ----------------------
 # Helper Functions
@@ -99,6 +127,165 @@ def as_variant(container: A, variant: str) -> object:
     if variant == "const_view":
         return container.getConstView()
     return container
+
+
+# Union of all element types handled by the scan reference implementation
+Element = int | float | complex | bool
+
+
+def cpp_minimum(a: Element, b: Element) -> Element:
+    # Min and Max are only used with bool, int and float arrays
+    if isinstance(a, complex) or isinstance(b, complex):
+        raise AssertionError("Min is not supported for complex values")
+    return min(a, b)
+
+
+def cpp_maximum(a: Element, b: Element) -> Element:
+    if isinstance(a, complex) or isinstance(b, complex):
+        raise AssertionError("Max is not supported for complex values")
+    return max(a, b)
+
+
+def cpp_binary_op(vt: type[Element], op: object) -> Callable[[Element, Element], Element]:
+    """Return a binary function mirroring the C++ semantics of op on the given value type.
+
+    The running value of a C++ scan has the array's value type, so the result of each
+    reduction step is converted back to it: Plus on bool arrays narrows the int sum back to
+    bool (logical OR), LogicalAnd on int or float arrays stores the bool result as 0/1.
+    """
+    if isinstance(op, (functionals.BitAnd, functionals.BitOr, functionals.BitXor)):
+        return cpp_bitwise_op(op)
+    # the conversion back to the array's value type narrows the result of each C++ reduction
+    # step (e.g. the int sum of two bools becomes bool); cpp_minimum and cpp_maximum return
+    # one of their operands, which already has the array's value type
+    narrow = cast("Callable[[object], Element]", vt)
+    if isinstance(op, functionals.Plus):
+        return lambda a, b: narrow(a + b)
+    if isinstance(op, functionals.Multiplies):
+        return lambda a, b: narrow(a * b)
+    if isinstance(op, functionals.Min):
+        return cpp_minimum
+    if isinstance(op, functionals.Max):
+        return cpp_maximum
+    if isinstance(op, functionals.LogicalAnd):
+        return lambda a, b: narrow(a != 0 and b != 0)
+    assert isinstance(op, functionals.LogicalOr)
+    return lambda a, b: narrow(a != 0 or b != 0)
+
+
+def cpp_bitwise_op(op: object) -> Callable[[Element, Element], Element]:
+    """Return a bitwise binary function for BitAnd, BitOr or BitXor (int arrays only)."""
+
+    def bit_and(a: Element, b: Element) -> Element:
+        if type(a) is not int or type(b) is not int:
+            raise AssertionError("BitAnd requires int values")
+        return a & b
+
+    def bit_or(a: Element, b: Element) -> Element:
+        if type(a) is not int or type(b) is not int:
+            raise AssertionError("BitOr requires int values")
+        return a | b
+
+    def bit_xor(a: Element, b: Element) -> Element:
+        if type(a) is not int or type(b) is not int:
+            raise AssertionError("BitXor requires int values")
+        return a ^ b
+
+    if isinstance(op, functionals.BitAnd):
+        return bit_and
+    if isinstance(op, functionals.BitOr):
+        return bit_or
+    assert isinstance(op, functionals.BitXor)
+    return bit_xor
+
+
+def numeric_limits_max(vt: type[Element]) -> Element:
+    """Return std::numeric_limits<T>::max() for the container value types."""
+    if vt is bool:
+        return True
+    if vt is int:
+        return 2**63 - 1
+    return sys.float_info.max
+
+
+def numeric_limits_lowest(vt: type[Element]) -> Element:
+    """Return std::numeric_limits<T>::lowest() for the container value types."""
+    if vt is bool:
+        return False
+    if vt is int:
+        return -(2**63)
+    return -sys.float_info.max
+
+
+def op_identity(vt: type[Element], op: object) -> Element:
+    """Return the identity element which the bindings use for op on the given value type.
+
+    LogicalAnd on non-bool value types uses 1 instead of TNL's numeric_limits<T>::max(),
+    which is not idempotent under the operation (see get_scan_identity in the bindings) -
+    this keeps the exclusive scan's first element the same on Host and CUDA.
+    """
+    if isinstance(op, functionals.Plus):
+        return vt(0)
+    if isinstance(op, functionals.Multiplies):
+        return vt(1)
+    if isinstance(op, functionals.Min):
+        return numeric_limits_max(vt)
+    if isinstance(op, functionals.LogicalAnd):
+        return vt(1)
+    if isinstance(op, functionals.Max):
+        return numeric_limits_lowest(vt)
+    if isinstance(op, functionals.LogicalOr):
+        return vt(0)
+    if isinstance(op, functionals.BitAnd):
+        return ~0
+    return 0
+
+
+def scan_reference(vt: type[Element], op: object, elements: list[Element]) -> tuple[list[Element], list[Element]]:
+    """Compute the expected inclusive and exclusive scan of the elements.
+
+    An exclusive scan writes the identity element as the first output element.
+    """
+    binop = cpp_binary_op(vt, op)
+    identity = op_identity(vt, op)
+    inclusive: list[Element] = []
+    exclusive: list[Element] = []
+    aux: Element = identity
+    for x in elements:
+        exclusive.append(aux)
+        aux = binop(aux, x)
+        inclusive.append(aux)
+    return inclusive, exclusive
+
+
+def to_elements(container: A, size: int) -> list[Element]:
+    """Read the first size elements of the container into a list (works on Host and CUDA)."""
+    return [container[i] for i in range(size)]
+
+
+def zero_element(container_type: type[object]) -> Element:
+    """Return the zero value of the container's value type, for initializing scan outputs."""
+    vt = value_type(container_type)
+    if vt is bool:
+        return False
+    if vt is int:
+        return 0
+    if vt is float:
+        return 0.0
+    return 0j
+
+
+def needs_approx(container_type: type[object]) -> bool:
+    """Float and complex scan results are compared approximately (parallel reordering of sums)."""
+    vt = value_type(container_type)
+    return vt is float or vt is complex
+
+
+def assert_elements_match(actual: list[Element], expected: list[Element], approx: bool) -> None:
+    if approx:
+        assert actual == pytest.approx(expected, rel=1e-12, abs=1e-12)
+    else:
+        assert actual == expected
 
 
 # ----------------------
@@ -507,6 +694,583 @@ def test_unsupported_containers() -> None:
         call_unchecked(pytnl.algorithms.reduce, static, functionals.Plus())
 
 
+# NOTE: The scan calls in the parametrized tests below go through call_unchecked, because
+# pyright cannot resolve the scan overloads for container TypeVars spanning multiple value
+# types (the input and output must be narrowed to the same value-type group together).
+# The overload signatures are still exercised statically by the tests with concrete
+# container types below, and by the bitwise tests, which use the int-only TypeVar Aint.
+
+
+@pytest.mark.parametrize("owning_type, input_variant, output_variant", scan_scalar_triples)
+@given(data=st.data())
+def test_scan_plus(owning_type: type[A], input_variant: str, output_variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, input_variant, max_abs=10.0))
+    out = create_container([zero_element(owning_type)] * len(elements), owning_type)
+    out_arg = cast(A, as_variant(out, output_variant))
+    inclusive, exclusive = scan_reference(value_type(owning_type), functionals.Plus(), elements)
+    call_unchecked(pytnl.algorithms.inclusiveScan, c, out_arg, functionals.Plus())
+    assert_elements_match(to_elements(out, len(elements)), inclusive, needs_approx(owning_type))
+    call_unchecked(pytnl.algorithms.exclusiveScan, c, out_arg, functionals.Plus())
+    assert_elements_match(to_elements(out, len(elements)), exclusive, needs_approx(owning_type))
+
+
+@pytest.mark.parametrize("owning_type, input_variant, output_variant", scan_scalar_triples)
+@given(data=st.data())
+def test_scan_multiplies(owning_type: type[A], input_variant: str, output_variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, input_variant, max_abs=2.0))
+    out = create_container([zero_element(owning_type)] * len(elements), owning_type)
+    out_arg = cast(A, as_variant(out, output_variant))
+    inclusive, exclusive = scan_reference(value_type(owning_type), functionals.Multiplies(), elements)
+    call_unchecked(pytnl.algorithms.inclusiveScan, c, out_arg, functionals.Multiplies())
+    assert_elements_match(to_elements(out, len(elements)), inclusive, needs_approx(owning_type))
+    call_unchecked(pytnl.algorithms.exclusiveScan, c, out_arg, functionals.Multiplies())
+    assert_elements_match(to_elements(out, len(elements)), exclusive, needs_approx(owning_type))
+
+
+# ----------------------
+# Scan: out-of-place, Min and Max (real value types)
+# ----------------------
+
+
+@pytest.mark.parametrize("owning_type, input_variant, output_variant", scan_real_triples)
+@given(data=st.data())
+def test_scan_min_max(owning_type: type[Areal], input_variant: str, output_variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, input_variant))
+    out = create_container([zero_element(owning_type)] * len(elements), owning_type)
+    out_arg = cast(Areal, as_variant(out, output_variant))
+    inclusive, exclusive = scan_reference(value_type(owning_type), functionals.Min(), elements)
+    call_unchecked(pytnl.algorithms.inclusiveScan, c, out_arg, functionals.Min())
+    assert_elements_match(to_elements(out, len(elements)), inclusive, False)
+    call_unchecked(pytnl.algorithms.exclusiveScan, c, out_arg, functionals.Min())
+    assert_elements_match(to_elements(out, len(elements)), exclusive, False)
+    inclusive, exclusive = scan_reference(value_type(owning_type), functionals.Max(), elements)
+    call_unchecked(pytnl.algorithms.inclusiveScan, c, out_arg, functionals.Max())
+    assert_elements_match(to_elements(out, len(elements)), inclusive, False)
+    call_unchecked(pytnl.algorithms.exclusiveScan, c, out_arg, functionals.Max())
+    assert_elements_match(to_elements(out, len(elements)), exclusive, False)
+
+
+# ----------------------
+# Scan: out-of-place, LogicalAnd and LogicalOr (real value types)
+# ----------------------
+
+
+@pytest.mark.parametrize("owning_type, input_variant, output_variant", scan_real_triples)
+@given(data=st.data())
+def test_scan_logical(owning_type: type[Areal], input_variant: str, output_variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, input_variant))
+    out = create_container([zero_element(owning_type)] * len(elements), owning_type)
+    out_arg = cast(Areal, as_variant(out, output_variant))
+    inclusive, exclusive = scan_reference(value_type(owning_type), functionals.LogicalAnd(), elements)
+    call_unchecked(pytnl.algorithms.inclusiveScan, c, out_arg, functionals.LogicalAnd())
+    assert_elements_match(to_elements(out, len(elements)), inclusive, False)
+    call_unchecked(pytnl.algorithms.exclusiveScan, c, out_arg, functionals.LogicalAnd())
+    assert_elements_match(to_elements(out, len(elements)), exclusive, False)
+    inclusive, exclusive = scan_reference(value_type(owning_type), functionals.LogicalOr(), elements)
+    call_unchecked(pytnl.algorithms.inclusiveScan, c, out_arg, functionals.LogicalOr())
+    assert_elements_match(to_elements(out, len(elements)), inclusive, False)
+    call_unchecked(pytnl.algorithms.exclusiveScan, c, out_arg, functionals.LogicalOr())
+    assert_elements_match(to_elements(out, len(elements)), exclusive, False)
+
+
+# ----------------------
+# Scan: out-of-place, bitwise operations (int value type only)
+# ----------------------
+
+
+@pytest.mark.parametrize("owning_type, input_variant, output_variant", scan_int_triples)
+@given(data=st.data())
+def test_scan_bitwise(owning_type: type[Aint], input_variant: str, output_variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, input_variant, max_abs=2**31))
+    out = create_container([zero_element(owning_type)] * len(elements), owning_type)
+    out_arg = cast(Aint, as_variant(out, output_variant))
+    for op in (functionals.BitAnd(), functionals.BitOr(), functionals.BitXor()):
+        inclusive, exclusive = scan_reference(value_type(owning_type), op, elements)
+        pytnl.algorithms.inclusiveScan(c, out_arg, op)
+        assert_elements_match(to_elements(out, len(elements)), inclusive, False)
+        pytnl.algorithms.exclusiveScan(c, out_arg, op)
+        assert_elements_match(to_elements(out, len(elements)), exclusive, False)
+
+
+# ----------------------
+# Scan: in-place
+# ----------------------
+
+
+def restore_elements(c: A, elements: list[Element]) -> None:
+    """Restore the input data after an in-place scan overwrote it."""
+    for i, val in enumerate(elements):
+        c[i] = val  # type: ignore[assignment, call-overload]
+
+
+@pytest.mark.parametrize("owning_type, variant", mutable_scalar_pairs)
+@given(data=st.data())
+def test_inplace_scan_plus(owning_type: type[A], variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, variant, max_abs=10.0))
+    inclusive, exclusive = scan_reference(value_type(owning_type), functionals.Plus(), elements)
+    call_unchecked(pytnl.algorithms.inplaceInclusiveScan, c, functionals.Plus())
+    assert_elements_match(to_elements(c, len(elements)), inclusive, needs_approx(owning_type))
+    restore_elements(c, elements)
+    call_unchecked(pytnl.algorithms.inplaceExclusiveScan, c, functionals.Plus())
+    assert_elements_match(to_elements(c, len(elements)), exclusive, needs_approx(owning_type))
+
+
+@pytest.mark.parametrize("owning_type, variant", mutable_scalar_pairs)
+@given(data=st.data())
+def test_inplace_scan_multiplies(owning_type: type[A], variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, variant, max_abs=2.0))
+    inclusive, exclusive = scan_reference(value_type(owning_type), functionals.Multiplies(), elements)
+    call_unchecked(pytnl.algorithms.inplaceInclusiveScan, c, functionals.Multiplies())
+    assert_elements_match(to_elements(c, len(elements)), inclusive, needs_approx(owning_type))
+    restore_elements(c, elements)
+    call_unchecked(pytnl.algorithms.inplaceExclusiveScan, c, functionals.Multiplies())
+    assert_elements_match(to_elements(c, len(elements)), exclusive, needs_approx(owning_type))
+
+
+@pytest.mark.parametrize("owning_type, variant", mutable_real_pairs)
+@given(data=st.data())
+def test_inplace_scan_min_max(owning_type: type[Areal], variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, variant))
+    for op in (functionals.Min(), functionals.Max()):
+        inclusive, exclusive = scan_reference(value_type(owning_type), op, elements)
+        call_unchecked(pytnl.algorithms.inplaceInclusiveScan, c, op)
+        assert_elements_match(to_elements(c, len(elements)), inclusive, False)
+        restore_elements(c, elements)
+        call_unchecked(pytnl.algorithms.inplaceExclusiveScan, c, op)
+        assert_elements_match(to_elements(c, len(elements)), exclusive, False)
+        restore_elements(c, elements)
+
+
+@pytest.mark.parametrize("owning_type, variant", mutable_real_pairs)
+@given(data=st.data())
+def test_inplace_scan_logical(owning_type: type[Areal], variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, variant))
+    for op in (functionals.LogicalAnd(), functionals.LogicalOr()):
+        inclusive, exclusive = scan_reference(value_type(owning_type), op, elements)
+        call_unchecked(pytnl.algorithms.inplaceInclusiveScan, c, op)
+        assert_elements_match(to_elements(c, len(elements)), inclusive, False)
+        restore_elements(c, elements)
+        call_unchecked(pytnl.algorithms.inplaceExclusiveScan, c, op)
+        assert_elements_match(to_elements(c, len(elements)), exclusive, False)
+        restore_elements(c, elements)
+
+
+@pytest.mark.parametrize("owning_type, variant", mutable_int_pairs)
+@given(data=st.data())
+def test_inplace_scan_bitwise(owning_type: type[Aint], variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, variant, max_abs=2**31))
+    for op in (functionals.BitAnd(), functionals.BitOr(), functionals.BitXor()):
+        inclusive, exclusive = scan_reference(value_type(owning_type), op, elements)
+        pytnl.algorithms.inplaceInclusiveScan(c, op)
+        assert_elements_match(to_elements(c, len(elements)), inclusive, False)
+        restore_elements(c, elements)
+        pytnl.algorithms.inplaceExclusiveScan(c, op)
+        assert_elements_match(to_elements(c, len(elements)), exclusive, False)
+        restore_elements(c, elements)
+
+
+# ----------------------
+# Scan: bool and logical semantics on other value types
+# ----------------------
+
+
+def test_scan_bool_semantics() -> None:
+    # on bool arrays, Plus acts as a logical OR and Multiplies as a logical AND (the C++
+    # result of each step is narrowed back to bool)
+    b = create_container([True, False, True, True], pytnl._containers.Array_bool)
+    out = pytnl._containers.Array_bool(4)
+    pytnl.algorithms.inclusiveScan(b, out, functionals.Plus())
+    assert to_elements(out, 4) == [True, True, True, True]
+    pytnl.algorithms.inclusiveScan(b, out, functionals.Multiplies())
+    assert to_elements(out, 4) == [True, False, False, False]
+    pytnl.algorithms.inclusiveScan(b, out, functionals.Min())
+    assert to_elements(out, 4) == [True, False, False, False]
+    pytnl.algorithms.inclusiveScan(b, out, functionals.Max())
+    assert to_elements(out, 4) == [True, True, True, True]
+    pytnl.algorithms.inclusiveScan(b, out, functionals.LogicalAnd())
+    assert to_elements(out, 4) == [True, False, False, False]
+    pytnl.algorithms.inclusiveScan(b, out, functionals.LogicalOr())
+    assert to_elements(out, 4) == [True, True, True, True]
+    # exclusive scans start from the identity element
+    pytnl.algorithms.exclusiveScan(b, out, functionals.LogicalAnd())
+    assert to_elements(out, 4) == [True, True, False, False]
+    pytnl.algorithms.exclusiveScan(b, out, functionals.Min())
+    assert to_elements(out, 4) == [True, True, False, False]
+
+
+def test_scan_int_logical_semantics() -> None:
+    # on int and float arrays, LogicalAnd and LogicalOr store the bool result as 0/1
+    v = create_container([0, 5, 0, 7], pytnl._containers.Vector_int)
+    out = pytnl._containers.Vector_int(4)
+    pytnl.algorithms.inclusiveScan(v, out, functionals.LogicalAnd())
+    assert to_elements(out, 4) == [0, 0, 0, 0]
+    pytnl.algorithms.inclusiveScan(v, out, functionals.LogicalOr())
+    assert to_elements(out, 4) == [0, 1, 1, 1]
+    v2 = create_container([3, 5, 0, 7], pytnl._containers.Vector_int)
+    pytnl.algorithms.inclusiveScan(v2, out, functionals.LogicalAnd())
+    assert to_elements(out, 4) == [1, 1, 0, 0]
+    f = create_container([1.5, 0.0, 2.5], pytnl._containers.Vector_float)
+    f_out = pytnl._containers.Vector_float(3)
+    pytnl.algorithms.inclusiveScan(f, f_out, functionals.LogicalOr())
+    assert to_elements(f_out, 3) == [1.0, 1.0, 1.0]
+    pytnl.algorithms.exclusiveScan(f, f_out, functionals.LogicalOr())
+    assert to_elements(f_out, 3) == [0.0, 1.0, 1.0]
+
+
+def test_scan_exclusive_identity_first_element() -> None:
+    vi = create_container([5, 3], pytnl._containers.Vector_int)
+    vo = pytnl._containers.Vector_int(2)
+    pytnl.algorithms.exclusiveScan(vi, vo, functionals.Min())
+    assert to_elements(vo, 2)[0] == 2**63 - 1
+    pytnl.algorithms.exclusiveScan(vi, vo, functionals.Max())
+    assert to_elements(vo, 2)[0] == -(2**63)
+    pytnl.algorithms.exclusiveScan(vi, vo, functionals.BitAnd())
+    assert to_elements(vo, 2)[0] == -1
+    pytnl.algorithms.exclusiveScan(vi, vo, functionals.BitOr())
+    assert to_elements(vo, 2)[0] == 0
+    vf = create_container([1.5, 2.5], pytnl._containers.Vector_float)
+    vfo = pytnl._containers.Vector_float(2)
+    pytnl.algorithms.exclusiveScan(vf, vfo, functionals.Min())
+    assert to_elements(vfo, 2)[0] == sys.float_info.max
+    pytnl.algorithms.exclusiveScan(vf, vfo, functionals.Max())
+    assert to_elements(vfo, 2)[0] == -sys.float_info.max
+    vb = create_container([True, False], pytnl._containers.Array_bool)
+    vbo = pytnl._containers.Array_bool(2)
+    pytnl.algorithms.exclusiveScan(vb, vbo, functionals.LogicalAnd())
+    assert to_elements(vbo, 2)[0] is True
+    vc = create_container([2j, 1j], pytnl._containers.Vector_complex)
+    vco = pytnl._containers.Vector_complex(2)
+    pytnl.algorithms.exclusiveScan(vc, vco, functionals.Multiplies())
+    assert to_elements(vco, 2)[0] == 1 + 0j
+    pytnl.algorithms.exclusiveScan(vc, vco, functionals.Plus())
+    assert to_elements(vco, 2)[0] == 0j
+
+
+def test_scan_concrete_container_calls() -> None:
+    # the scan functions are callable with concrete container types (checked statically) and
+    # return None (annotated and verified by the type checkers)
+    v = create_container([1.0, 2.0], pytnl._containers.Vector_float)
+    out = pytnl._containers.Vector_float(2)
+    pytnl.algorithms.inclusiveScan(v, out, functionals.Plus())
+    assert to_elements(out, 2) == [1.0, 3.0]
+    pytnl.algorithms.exclusiveScan(v, out, functionals.Plus())
+    assert to_elements(out, 2) == [0.0, 1.0]
+    pytnl.algorithms.inplaceInclusiveScan(v, functionals.Plus())
+    assert to_elements(v, 2) == [1.0, 3.0]
+    pytnl.algorithms.inplaceExclusiveScan(v, functionals.Plus())
+    assert to_elements(v, 2) == [0.0, 1.0]
+
+
+# ----------------------
+# Scan: subranges, output offsets and empty ranges
+# ----------------------
+
+
+def test_scan_subrange_and_output_offset() -> None:
+    elements = [float(i) for i in range(10)]
+    v = create_container(elements, pytnl._containers.Vector_float)
+    out = create_container([-1.0] * 12, pytnl._containers.Vector_float)
+    pytnl.algorithms.inclusiveScan(v, out, functionals.Plus(), begin=2, end=7, outputBegin=3)
+    # sums of integer-valued floats are exact regardless of the evaluation order
+    assert to_elements(out, 12) == [-1.0] * 3 + [2.0, 5.0, 9.0, 14.0, 20.0] + [-1.0] * 4
+    pytnl.algorithms.exclusiveScan(v, out, functionals.Plus(), begin=2, end=7, outputBegin=3)
+    assert to_elements(out, 12) == [-1.0] * 3 + [0.0, 2.0, 5.0, 9.0, 14.0] + [-1.0] * 4
+    # end == 0 means the input size
+    pytnl.algorithms.inclusiveScan(v, out, functionals.Plus(), begin=8, end=0, outputBegin=10)
+    assert to_elements(out, 12) == [-1.0] * 3 + [0.0, 2.0, 5.0, 9.0, 14.0] + [-1.0] * 2 + [8.0, 17.0]
+    # in-place subrange
+    pytnl.algorithms.inplaceInclusiveScan(v, functionals.Plus(), begin=2, end=5)
+    assert to_elements(v, 10) == [0.0, 1.0, 2.0, 5.0, 9.0] + [float(i) for i in range(5, 10)]
+    pytnl.algorithms.inplaceExclusiveScan(v, functionals.Plus(), begin=6, end=9)
+    assert to_elements(v, 10) == [0.0, 1.0, 2.0, 5.0, 9.0, 5.0, 0.0, 6.0, 13.0, 9.0]
+
+
+def test_scan_input_subrange_view() -> None:
+    elements = [float(i) for i in range(10)]
+    v = create_container(elements, pytnl._containers.Vector_float)
+    out = create_container([-1.0] * 5, pytnl._containers.Vector_float)
+    # begin and end are relative to the view
+    pytnl.algorithms.inclusiveScan(v.getView(2, 7), out, functionals.Plus(), begin=1, end=4)
+    assert to_elements(out, 5) == [3.0, 7.0, 12.0, -1.0, -1.0]
+    pytnl.algorithms.exclusiveScan(v.getConstView(2, 7), out, functionals.Plus(), begin=1, end=4, outputBegin=2)
+    assert to_elements(out, 5) == [3.0, 7.0, 0.0, 3.0, 7.0]
+
+
+@pytest.mark.parametrize("owning_type", owning_bool_types + owning_int_types + owning_float_types + owning_complex_types)
+def test_scan_empty_and_degenerate_ranges(owning_type: type[A]) -> None:
+    # empty input (size 0): nothing is written
+    empty = create_container([], owning_type)
+    out = create_container([zero_element(owning_type)] * 3, owning_type)
+    initial = to_elements(out, 3)
+    call_unchecked(pytnl.algorithms.inclusiveScan, empty, out, functionals.Plus())
+    call_unchecked(pytnl.algorithms.exclusiveScan, empty, out, functionals.Plus())
+    assert to_elements(out, 3) == initial
+    # in-place scans of empty arrays and degenerate ranges do nothing
+    call_unchecked(pytnl.algorithms.inplaceInclusiveScan, empty, functionals.Plus())
+    call_unchecked(pytnl.algorithms.inplaceExclusiveScan, empty, functionals.Plus())
+    if value_type(owning_type) is bool:
+        element: Element = True
+    elif value_type(owning_type) is int:
+        element = 7
+    elif value_type(owning_type) is float:
+        element = 3.5
+    else:
+        element = 2j
+    v = create_container([element, element, element], owning_type)
+    call_unchecked(pytnl.algorithms.inplaceInclusiveScan, v, functionals.Plus(), 1, 1)
+    call_unchecked(pytnl.algorithms.inplaceExclusiveScan, v, functionals.Plus(), 2, 2)
+    assert to_elements(v, 3) == [element, element, element]
+    out2 = create_container([zero_element(owning_type)] * 3, owning_type)
+    initial2 = to_elements(out2, 3)
+    call_unchecked(pytnl.algorithms.inclusiveScan, v, out2, functionals.Plus(), 3, 0)
+    call_unchecked(pytnl.algorithms.exclusiveScan, v, out2, functionals.Plus(), 3, 3)
+    assert to_elements(out2, 3) == initial2
+
+
+def test_scan_exact_alias() -> None:
+    # passing the same view as the input and the output works in-place, like the inplace
+    # functions (partially overlapping views are rejected, see the error tests)
+    elements = [1.0, 2.0, 3.0, 4.0]
+    v1 = create_container(elements, pytnl._containers.Vector_float)
+    pytnl.algorithms.inclusiveScan(v1, v1, functionals.Plus())
+    assert to_elements(v1, 4) == [1.0, 3.0, 6.0, 10.0]
+    v2 = create_container(elements, pytnl._containers.Vector_float)
+    pytnl.algorithms.exclusiveScan(v2.getView(), v2.getView(), functionals.Plus())
+    assert to_elements(v2, 4) == [0.0, 1.0, 3.0, 6.0]
+    v3 = create_container(elements, pytnl._containers.Vector_float)
+    pytnl.algorithms.inplaceExclusiveScan(v3, functionals.Plus())
+    assert to_elements(v2, 4) == to_elements(v3, 4)
+
+
+def test_scan_exact_alias_multiblock() -> None:
+    # whole-array exact aliasing on data large enough to exercise the multi-block
+    # parallel scan paths (the host scan splits into multiple OpenMP blocks above 1024
+    # elements)
+    size = 4096
+    v = create_container([1.0] * size, pytnl._containers.Vector_float)
+    pytnl.algorithms.inclusiveScan(v, v, functionals.Plus())
+    assert to_elements(v, size) == [float(i + 1) for i in range(size)]
+    v2 = create_container([1.0] * size, pytnl._containers.Vector_float)
+    pytnl.algorithms.exclusiveScan(v2, v2, functionals.Plus())
+    assert to_elements(v2, size) == [float(i) for i in range(size)]
+    v3 = create_container([1.0] * size, pytnl._containers.Vector_float)
+    pytnl.algorithms.inplaceExclusiveScan(v3, functionals.Plus())
+    assert to_elements(v3, size) == to_elements(v2, size)
+    # the same for an int array with a bitwise operation
+    vi = create_container(list(range(size)), pytnl._containers.Vector_int)
+    pytnl.algorithms.inclusiveScan(vi, vi, functionals.BitXor())
+    expected: list[Element] = []
+    acc = 0
+    for x in range(size):
+        acc ^= x
+        expected.append(acc)
+    assert to_elements(vi, size) == expected
+
+
+def test_scan_alias_offset_views() -> None:
+    # the same absolute range is expressed through two different views with nonzero offsets:
+    # the input view starts at index 100 with begin=50, the output view starts at index 150,
+    # so both cover [150, 4200) of the underlying array and the scan works in-place
+    elements: list[Element] = [float(i % 5 + 1) for i in range(4200)]
+    v = create_container(elements, pytnl._containers.Vector_float)
+    pytnl.algorithms.inclusiveScan(v.getView(100, 4200), v.getView(150, 4200), functionals.Plus(), begin=50)
+    # the head of the array before the scanned range is left untouched
+    assert to_elements(v, 150) == elements[:150]
+    inclusive, _exclusive = scan_reference(float, functionals.Plus(), elements[150:])
+    assert to_elements(v, 4200)[150:] == pytest.approx(inclusive)
+    # exclusive scan with the roles of the offsets swapped
+    v2 = create_container(elements, pytnl._containers.Vector_float)
+    pytnl.algorithms.exclusiveScan(v2.getView(150, 4200), v2.getView(100, 4200), functionals.Plus(), end=4050, outputBegin=50)
+    assert to_elements(v2, 100) == elements[:100]
+    _inclusive, exclusive = scan_reference(float, functionals.Plus(), elements[150:])
+    assert to_elements(v2, 4200)[150:] == pytest.approx(exclusive)
+
+
+# ----------------------
+# Scan: large containers (exercise the parallel scan paths)
+# ----------------------
+
+
+def test_large_containers_scan() -> None:
+    # larger than the minimal OpenMP block size (1024), so the host scan is split into
+    # multiple blocks and combined by the parallel two-phase algorithm
+    size = 4096
+    elements = [float(i) for i in range(size)]
+    v = create_container(elements, pytnl._containers.Vector_float)
+    out = pytnl._containers.Vector_float(size)
+    pytnl.algorithms.inclusiveScan(v, out, functionals.Plus())
+    assert to_elements(out, size) == pytest.approx([float(i * (i + 1) // 2) for i in range(size)])
+    pytnl.algorithms.exclusiveScan(v, out, functionals.Plus())
+    assert to_elements(out, size) == pytest.approx([float(i * (i - 1) // 2) for i in range(size)])
+    # min and max scans are exact even in parallel (no rounding)
+    pytnl.algorithms.inclusiveScan(v, out, functionals.Min())
+    assert to_elements(out, size) == [0.0] * size
+    pytnl.algorithms.inclusiveScan(v, out, functionals.Max())
+    assert to_elements(out, size) == [float(i) for i in range(size)]
+
+    int_elements = [i - 500 for i in range(size)]
+    vi = create_container(int_elements, pytnl._containers.Vector_int)
+    vo = pytnl._containers.Vector_int(size)
+    pytnl.algorithms.inclusiveScan(vi, vo, functionals.BitOr())
+    expected: list[Element] = []
+    acc = 0
+    for x in int_elements:
+        acc |= x
+        expected.append(acc)
+    assert to_elements(vo, size) == expected
+    pytnl.algorithms.exclusiveScan(vi, vo, functionals.BitXor())
+    expected = []
+    acc = 0
+    for x in int_elements:
+        expected.append(acc)
+        acc ^= x
+    assert to_elements(vo, size) == expected
+
+    # sums of integer-valued complex components are exact regardless of the evaluation order
+    complex_elements = [complex(i, -i) for i in range(size)]
+    vc = create_container(complex_elements, pytnl._containers.Vector_complex)
+    vco = pytnl._containers.Vector_complex(size)
+    pytnl.algorithms.inclusiveScan(vc, vco, functionals.Plus())
+    assert to_elements(vco, size) == [complex(i * (i + 1) // 2, -i * (i + 1) // 2) for i in range(size)]
+
+
+def test_scan_logical_and_large() -> None:
+    # LogicalAnd on non-bool arrays with data large enough to exercise the multi-block
+    # parallel paths: the normalized identity (1, not numeric_limits<T>::max()) must produce
+    # the same results on all code paths, including the exclusive scan's first element
+    size = 4096
+    elements: list[Element] = [1.0 if i % 4 != 2 else 0.0 for i in range(size)]
+    v = create_container(elements, pytnl._containers.Vector_float)
+    out = pytnl._containers.Vector_float(size)
+    inclusive, exclusive = scan_reference(float, functionals.LogicalAnd(), elements)
+    pytnl.algorithms.inclusiveScan(v, out, functionals.LogicalAnd())
+    assert to_elements(out, size) == inclusive
+    pytnl.algorithms.exclusiveScan(v, out, functionals.LogicalAnd())
+    assert to_elements(out, size) == exclusive
+    assert exclusive[0] == 1.0
+
+    int_elements: list[Element] = [1 if i % 4 != 2 else 0 for i in range(size)]
+    vi = create_container(int_elements, pytnl._containers.Vector_int)
+    incl_int, excl_int = scan_reference(int, functionals.LogicalAnd(), int_elements)
+    pytnl.algorithms.inclusiveScan(vi, vi, functionals.LogicalAnd())
+    assert to_elements(vi, size) == incl_int
+    restore_elements(vi, int_elements)
+    pytnl.algorithms.inplaceExclusiveScan(vi, functionals.LogicalAnd())
+    assert to_elements(vi, size) == excl_int
+    assert excl_int[0] == 1
+
+
+# ----------------------
+# Scan: error handling
+# ----------------------
+
+
+def test_scan_range_errors() -> None:
+    v = create_container([1.0, 2.0, 3.0], pytnl._containers.Vector_float)
+    out = pytnl._containers.Vector_float(3)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.inclusiveScan(v, out, functionals.Plus(), begin=-1)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.inclusiveScan(v, out, functionals.Plus(), begin=4)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.exclusiveScan(v, out, functionals.Plus(), end=4)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.exclusiveScan(v, out, functionals.Plus(), begin=2, end=1)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.inclusiveScan(v, out, functionals.Plus(), outputBegin=-1)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.inclusiveScan(v, out, functionals.Plus(), outputBegin=1)
+    small = pytnl._containers.Vector_float(2)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.inclusiveScan(v, small, functionals.Plus())
+    with pytest.raises(IndexError):
+        pytnl.algorithms.exclusiveScan(v.getView(1), small, functionals.Plus(), outputBegin=1)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.inplaceInclusiveScan(v, functionals.Plus(), begin=-1)
+    with pytest.raises(IndexError):
+        pytnl.algorithms.inplaceExclusiveScan(v, functionals.Plus(), end=4)
+
+
+def test_scan_overlapping_views() -> None:
+    v = create_container([1.0] * 10, pytnl._containers.Vector_float)
+    with pytest.raises(ValueError, match="overlap"):
+        pytnl.algorithms.inclusiveScan(v.getView(0, 8), v.getView(2, 10), functionals.Plus())
+    with pytest.raises(ValueError, match="overlap"):
+        pytnl.algorithms.exclusiveScan(v.getView(2, 10), v, functionals.Plus())
+    # identical ranges are allowed (in-place semantics)
+    pytnl.algorithms.inclusiveScan(v, v.getView(), functionals.Plus())
+    assert to_elements(v, 10) == [float(i + 1) for i in range(10)]
+
+
+def test_scan_const_output_rejected() -> None:
+    v = create_container([1.0, 2.0], pytnl._containers.Vector_float)
+    const_out = v.getConstView()
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, v, const_out, functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.exclusiveScan, v, const_out, functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceInclusiveScan, const_out, functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceExclusiveScan, const_out, functionals.Plus())
+
+
+def test_scan_unsupported_combinations() -> None:
+    vc = pytnl._containers.Vector_complex(2)
+    vco = pytnl._containers.Vector_complex(2)
+    vf = pytnl._containers.Vector_float(2)
+    vfo = pytnl._containers.Vector_float(2)
+    vb = pytnl._containers.Array_bool(2)
+    vbo = pytnl._containers.Array_bool(2)
+    vi = pytnl._containers.Vector_int(2)
+    vio = pytnl._containers.Vector_int(2)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, vc, vco, functionals.Min())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.exclusiveScan, vc, vco, functionals.LogicalAnd())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, vc, vco, functionals.BitAnd())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, vf, vfo, functionals.BitAnd())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, vb, vbo, functionals.BitAnd())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceInclusiveScan, vf, functionals.BitXor())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceExclusiveScan, vb, functionals.BitOr())
+    # reductions with argument are not supported by scans
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, vi, vio, functionals.MinWithArg())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.exclusiveScan, vi, vio, functionals.MaxWithArg())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceInclusiveScan, vi, functionals.AnyWithArg())
+
+
+def test_scan_dispatch_errors() -> None:
+    v = pytnl._containers.Vector_int(3)
+    out = pytnl._containers.Vector_int(3)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, [1, 2, 3], out, functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.exclusiveScan, v, [0, 0, 0], functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, v, out, "plus")
+    with pytest.raises(TypeError):
+        # the function object must be an instance, not the class
+        call_unchecked(pytnl.algorithms.inclusiveScan, v, out, functionals.Plus)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceInclusiveScan, v, functionals.Multiplies)
+
+
+def test_scan_unsupported_containers() -> None:
+    static = pytnl._containers.StaticVector_3_float([1.0, 2.0, 3.0])
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, static, static, functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceExclusiveScan, static, functionals.Plus())
+
+
 def test_alias_types_runtime_safe() -> None:
     for name in (
         "_BoolArray",
@@ -517,6 +1281,14 @@ def test_alias_types_runtime_safe() -> None:
         "_HostIntArray",
         "_HostFloatArray",
         "_HostComplexArray",
+        "_MutableBoolArray",
+        "_MutableIntArray",
+        "_MutableFloatArray",
+        "_MutableComplexArray",
+        "_HostMutableBoolArray",
+        "_HostMutableIntArray",
+        "_HostMutableFloatArray",
+        "_HostMutableComplexArray",
     ):
         alias = cast(TypeAliasType, getattr(pytnl.algorithms, name))
         assert alias.__value__ is not None

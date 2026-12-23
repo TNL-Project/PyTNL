@@ -2,10 +2,12 @@
 #include <pytnl/pytnl.h>
 
 #include <TNL/Algorithms/reduce.h>
+#include <TNL/Algorithms/scan.h>
 #include <TNL/Arithmetics/Complex.h>
 #include <TNL/Functional.h>
 
 #include <pytnl/algorithms/reduce_functions.h>
+#include <pytnl/algorithms/scan_functions.h>
 #include <pytnl/complex_caster.h>
 
 using namespace TNL::Containers;
@@ -35,4 +37,20 @@ NB_MODULE( _algorithms_cuda, m )
    def_reduce_functions< _array_view< RealType const > >( m );
    def_reduce_functions< _array_view< CudaComplex > >( m );
    def_reduce_functions< _array_view< CudaComplex const > >( m );
+
+   // out-of-place scans: mutable input, mutable output
+   def_scan_functions< _array_view< bool >, _array_view< bool > >( m );
+   def_scan_functions< _array_view< IndexType >, _array_view< IndexType > >( m );
+   def_scan_functions< _array_view< RealType >, _array_view< RealType > >( m );
+   def_scan_functions< _array_view< CudaComplex >, _array_view< CudaComplex > >( m );
+   // out-of-place scans: const input (funnels into the same kernels as the mutable input)
+   def_scan_functions< _array_view< bool const >, _array_view< bool > >( m );
+   def_scan_functions< _array_view< IndexType const >, _array_view< IndexType > >( m );
+   def_scan_functions< _array_view< RealType const >, _array_view< RealType > >( m );
+   def_scan_functions< _array_view< CudaComplex const >, _array_view< CudaComplex > >( m );
+   // in-place scans: mutable views only
+   def_inplace_scan_functions< _array_view< bool > >( m );
+   def_inplace_scan_functions< _array_view< IndexType > >( m );
+   def_inplace_scan_functions< _array_view< RealType > >( m );
+   def_inplace_scan_functions< _array_view< CudaComplex > >( m );
 }
