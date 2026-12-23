@@ -9,13 +9,19 @@ import pytnl._containers
 from pytnl._algorithms import functionals
 
 __all__ = [
+    "ascendingSort",
+    "descendingSort",
     "exclusiveScan",
     "functionals",
     "inclusiveScan",
     "inplaceExclusiveScan",
     "inplaceInclusiveScan",
+    "isAscending",
+    "isDescending",
+    "isSorted",
     "reduce",
     "reduceWithArgument",
+    "sort",
 ]
 
 
@@ -113,8 +119,9 @@ type _HostMutableComplexArray = (
 )
 
 # NOTE: The CUDA protocols cannot exclude const views statically (they are structurally
-# identical to the mutable views), so a const view passed as a scan output is rejected only
-# at runtime, with a TypeError.
+# identical to the mutable views), so a const view passed as a mutable algorithm argument
+# (a scan output or the array of an in-place sort) is rejected only at runtime, with a
+# TypeError.
 type _MutableBoolArray = _HostMutableBoolArray | _CudaBoolArray
 type _MutableIntArray = _HostMutableIntArray | _CudaIntArray
 type _MutableFloatArray = _HostMutableFloatArray | _CudaFloatArray
@@ -582,3 +589,180 @@ def inplaceExclusiveScan(array: object, op: object, /, begin: int = 0, end: int 
     `IndexError`.
     """
     _dispatch_array_function("inplaceExclusiveScan", array, op, begin, end)
+
+
+# NOTE: The sorting overloads are grouped by the array value type, like the reduce overloads.
+# Sorting requires an ordering of the elements, so only bool, int and float arrays are
+# supported - complex arrays have no matching overload and are rejected with a TypeError.
+# Float arrays must not contain NaN: comparisons with NaN are always false, so the
+# comparators would not induce the strict weak ordering which the sorting algorithms
+# (std::sort on Host, CUB merge sort on Cuda) require. The array must be a mutable container
+# - const views are rejected with a TypeError. The comparators are restricted to the Less and
+# Greater function objects from pytnl.algorithms.functionals, which induce a strict weak
+# ordering on NaN-free data - arbitrary Python callables are not supported, because they
+# cannot be dispatched to the sorting kernels (especially on CUDA). The TNL default sorter
+# is used (STLSort on Host, CUBMergeSort on Cuda) and the sort is not guaranteed to be
+# stable. The index-based TNL sort overload taking compare and swap lambdas is not bound,
+# because it requires user callbacks.
+
+
+@overload
+def ascendingSort(array: _MutableBoolArray, /) -> None: ...
+
+
+@overload
+def ascendingSort(array: _MutableIntArray, /) -> None: ...
+
+
+@overload
+def ascendingSort(array: _MutableFloatArray, /) -> None: ...
+
+
+def ascendingSort(array: object, /) -> None:
+    """
+    Sort an array (or view) in ascending order, in-place.
+
+    The sort runs on the device of the array (Host or Cuda). Supported containers are Array,
+    Vector, ArrayView and VectorView - the array must be mutable, so const views are rejected
+    with a `TypeError`. Only bool, int and float arrays can be sorted (complex values have
+    no ordering). Float arrays must not contain NaN - comparisons with NaN are always false,
+    so the comparators would not induce the strict weak ordering required by the sorting
+    algorithms and the result would be undefined. The sort is not guaranteed to be stable.
+    """
+    _dispatch_array_function("ascendingSort", array)
+
+
+@overload
+def descendingSort(array: _MutableBoolArray, /) -> None: ...
+
+
+@overload
+def descendingSort(array: _MutableIntArray, /) -> None: ...
+
+
+@overload
+def descendingSort(array: _MutableFloatArray, /) -> None: ...
+
+
+def descendingSort(array: object, /) -> None:
+    """
+    Sort an array (or view) in descending order, in-place.
+
+    The sort runs on the device of the array (Host or Cuda). Supported containers are Array,
+    Vector, ArrayView and VectorView - the array must be mutable, so const views are rejected
+    with a `TypeError`. Only bool, int and float arrays can be sorted (complex values have
+    no ordering). Float arrays must not contain NaN - comparisons with NaN are always false,
+    so the comparators would not induce the strict weak ordering required by the sorting
+    algorithms and the result would be undefined. The sort is not guaranteed to be stable.
+    """
+    _dispatch_array_function("descendingSort", array)
+
+
+@overload
+def sort(array: _MutableBoolArray, compare: functionals.Less | functionals.Greater, /) -> None: ...
+
+
+@overload
+def sort(array: _MutableIntArray, compare: functionals.Less | functionals.Greater, /) -> None: ...
+
+
+@overload
+def sort(array: _MutableFloatArray, compare: functionals.Less | functionals.Greater, /) -> None: ...
+
+
+def sort(array: object, compare: object, /) -> None:
+    """
+    Sort an array (or view) in-place, using the given comparator function object.
+
+    The sort runs on the device of the array (Host or Cuda). Supported containers are Array,
+    Vector, ArrayView and VectorView - the array must be mutable, so const views are rejected
+    with a `TypeError`. Only bool, int and float arrays can be sorted (complex values have
+    no ordering). Float arrays must not contain NaN - comparisons with NaN are always false,
+    so the comparators would not induce the strict weak ordering required by the sorting
+    algorithms and the result would be undefined. The sort is not guaranteed to be stable.
+
+    The ``compare`` must be an instance of `Less` or `Greater` from
+    `pytnl.algorithms.functionals` - they induce the strict weak ordering which the sorting
+    algorithms require. Arbitrary Python callables (lambdas, `operator.lt`, ...) are not
+    supported, because they cannot be dispatched to the sorting kernels, especially on CUDA.
+    Use `ascendingSort` or `descendingSort` for the common cases.
+    """
+    _dispatch_array_function("sort", array, compare)
+
+
+@overload
+def isSorted(array: _BoolArray, compare: functionals.Less | functionals.Greater, /) -> bool: ...
+
+
+@overload
+def isSorted(array: _IntArray, compare: functionals.Less | functionals.Greater, /) -> bool: ...
+
+
+@overload
+def isSorted(array: _FloatArray, compare: functionals.Less | functionals.Greater, /) -> bool: ...
+
+
+def isSorted(array: object, compare: object, /) -> bool:
+    """
+    Check whether an array (or view) is sorted according to the given comparator function object.
+
+    The check runs in parallel on the device of the array (Host or Cuda). Supported containers
+    are Array, Vector, ArrayView, VectorView and their const variants. Only bool, int and
+    float arrays can be checked (complex values have no ordering). Float arrays containing
+    NaN are not supported meaningfully - comparisons with NaN are always false, so the check
+    may report such an array as sorted.
+
+    The ``compare`` must be an instance of `Less` or `Greater` from
+    `pytnl.algorithms.functionals`. Empty and single-element arrays are always sorted.
+    """
+    return cast(bool, _dispatch_array_function("isSorted", array, compare))
+
+
+@overload
+def isAscending(array: _BoolArray, /) -> bool: ...
+
+
+@overload
+def isAscending(array: _IntArray, /) -> bool: ...
+
+
+@overload
+def isAscending(array: _FloatArray, /) -> bool: ...
+
+
+def isAscending(array: object, /) -> bool:
+    """
+    Check whether an array (or view) is sorted in ascending order.
+
+    Equivalent to ``isSorted(array, Less())``. The check runs in parallel on the device of
+    the array (Host or Cuda). Supported containers are Array, Vector, ArrayView, VectorView
+    and their const variants. Only bool, int and float arrays can be checked (complex values
+    have no ordering); float arrays containing NaN are not supported meaningfully (see
+    `isSorted`). Empty and single-element arrays are always sorted.
+    """
+    return cast(bool, _dispatch_array_function("isAscending", array))
+
+
+@overload
+def isDescending(array: _BoolArray, /) -> bool: ...
+
+
+@overload
+def isDescending(array: _IntArray, /) -> bool: ...
+
+
+@overload
+def isDescending(array: _FloatArray, /) -> bool: ...
+
+
+def isDescending(array: object, /) -> bool:
+    """
+    Check whether an array (or view) is sorted in descending order.
+
+    Equivalent to ``isSorted(array, Greater())``. The check runs in parallel on the device of
+    the array (Host or Cuda). Supported containers are Array, Vector, ArrayView, VectorView
+    and their const variants. Only bool, int and float arrays can be checked (complex values
+    have no ordering); float arrays containing NaN are not supported meaningfully (see
+    `isSorted`). Empty and single-element arrays are always sorted.
+    """
+    return cast(bool, _dispatch_array_function("isDescending", array))

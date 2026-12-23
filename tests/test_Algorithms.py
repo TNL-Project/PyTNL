@@ -1,5 +1,6 @@
 import sys
 from collections.abc import Callable, Collection
+from itertools import pairwise
 from typing import TypeAliasType, TypeVar, cast
 
 import pytest
@@ -320,6 +321,9 @@ def element_strategy(container_type: type[object]) -> st.SearchStrategy[int | fl
     if value_type(container_type) is int:
         return st.integers(min_value=-(2**31), max_value=2**31)
     if value_type(container_type) is float:
+        # NaN is excluded because comparisons with NaN are always false, so the sorting and
+        # sortedness tests would violate the strict weak ordering precondition; infinities
+        # are excluded to keep the scan sums and products finite
         return st.floats(allow_nan=False, allow_infinity=False)
     return complex_numbers()
 
@@ -692,6 +696,19 @@ def test_unsupported_containers() -> None:
     static = pytnl._containers.StaticVector_3_float([1.0, 2.0, 3.0])
     with pytest.raises(TypeError):
         call_unchecked(pytnl.algorithms.reduce, static, functionals.Plus())
+    # NDArray containers are not supported, not even 1D ones
+    nd1 = pytnl._containers.NDArray_1_int()
+    nd1.setSizes(3)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.reduce, nd1, functionals.Plus())
+    nd2 = pytnl._containers.NDArray_2_int()
+    nd2.setSizes(2, 3)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.reduce, nd2, functionals.Plus())
+    # DistributedArray containers are not supported either
+    da = pytnl._containers.DistributedArray_int()
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.reduce, da, functionals.Plus())
 
 
 # NOTE: The scan calls in the parametrized tests below go through call_unchecked, because
@@ -1269,6 +1286,282 @@ def test_scan_unsupported_containers() -> None:
         call_unchecked(pytnl.algorithms.inclusiveScan, static, static, functionals.Plus())
     with pytest.raises(TypeError):
         call_unchecked(pytnl.algorithms.inplaceExclusiveScan, static, functionals.Plus())
+    # NDArray containers are not supported, not even 1D ones
+    nd1 = pytnl._containers.NDArray_1_int()
+    nd1.setSizes(3)
+    out = pytnl._containers.Vector_int(3)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, nd1, out, functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceExclusiveScan, nd1, functionals.Plus())
+    # DistributedArray containers are not supported either
+    da = pytnl._containers.DistributedArray_int()
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inclusiveScan, da, out, functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.inplaceExclusiveScan, da, functionals.Plus())
+
+
+# ----------------------
+# Sort: in-place sorting (real value types)
+# ----------------------
+
+
+@pytest.mark.parametrize("owning_type, variant", mutable_real_pairs)
+@given(data=st.data())
+def test_sort_ascending_descending(owning_type: type[Areal], variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, variant))
+    pytnl.algorithms.ascendingSort(c)
+    assert to_elements(c, len(elements)) == sorted(real_elements(elements))
+    assert pytnl.algorithms.isAscending(c) is True
+    pytnl.algorithms.descendingSort(c)
+    assert to_elements(c, len(elements)) == sorted(real_elements(elements), reverse=True)
+    assert pytnl.algorithms.isDescending(c) is True
+
+
+@pytest.mark.parametrize("owning_type, variant", mutable_real_pairs)
+@given(data=st.data())
+def test_sort_with_comparators(owning_type: type[Areal], variant: str, data: st.DataObject) -> None:
+    c, elements, _owner = data.draw(container_strategy(owning_type, variant))
+    pytnl.algorithms.sort(c, functionals.Less())
+    assert to_elements(c, len(elements)) == sorted(real_elements(elements))
+    assert pytnl.algorithms.isSorted(c, functionals.Less()) is True
+    pytnl.algorithms.sort(c, functionals.Greater())
+    assert to_elements(c, len(elements)) == sorted(real_elements(elements), reverse=True)
+    assert pytnl.algorithms.isSorted(c, functionals.Greater()) is True
+
+
+@pytest.mark.parametrize("owning_type, variant", real_pairs)
+@given(data=st.data())
+def test_is_sorted_checks(owning_type: type[Areal], variant: str, data: st.DataObject) -> None:
+    c, elements, owner = data.draw(container_strategy(owning_type, variant))
+    reals = real_elements(elements)
+    expected_ascending = all(a <= b for a, b in pairwise(reals))
+    expected_descending = all(a >= b for a, b in pairwise(reals))
+    assert pytnl.algorithms.isAscending(c) is expected_ascending
+    assert pytnl.algorithms.isDescending(c) is expected_descending
+    assert pytnl.algorithms.isSorted(c, functionals.Less()) is expected_ascending
+    assert pytnl.algorithms.isSorted(c, functionals.Greater()) is expected_descending
+    # the checks also work on sorted data (a view or const view must see the sorted owner);
+    # arrays with less than two distinct elements are sorted in both directions
+    all_equal = all(a == b for a, b in pairwise(reals))
+    pytnl.algorithms.ascendingSort(owner)
+    assert pytnl.algorithms.isAscending(c) is True
+    assert pytnl.algorithms.isDescending(c) is all_equal
+    assert pytnl.algorithms.isSorted(c, functionals.Greater()) is all_equal
+    pytnl.algorithms.descendingSort(owner)
+    assert pytnl.algorithms.isDescending(c) is True
+    assert pytnl.algorithms.isSorted(c, functionals.Less()) is all_equal
+
+
+def test_sort_empty_single_and_duplicates() -> None:
+    # empty arrays are trivially sorted and sorting them does nothing
+    v = create_container([], pytnl._containers.Vector_float)
+    pytnl.algorithms.ascendingSort(v)
+    pytnl.algorithms.descendingSort(v)
+    pytnl.algorithms.sort(v, functionals.Less())
+    assert pytnl.algorithms.isAscending(v) is True
+    assert pytnl.algorithms.isDescending(v) is True
+    assert pytnl.algorithms.isSorted(v, functionals.Less()) is True
+    # single-element arrays are trivially sorted in both directions
+    v1 = create_container([42.0], pytnl._containers.Vector_float)
+    pytnl.algorithms.descendingSort(v1)
+    assert to_elements(v1, 1) == [42.0]
+    assert pytnl.algorithms.isAscending(v1) is True
+    assert pytnl.algorithms.isDescending(v1) is True
+    # duplicates (equal adjacent elements keep both directions sorted)
+    d = create_container([2.0, 1.0, 2.0, 1.0, 1.0], pytnl._containers.Vector_float)
+    pytnl.algorithms.ascendingSort(d)
+    assert to_elements(d, 5) == [1.0, 1.0, 1.0, 2.0, 2.0]
+    assert pytnl.algorithms.isAscending(d) is True
+    assert pytnl.algorithms.isDescending(d) is False
+    unsorted = create_container([1.0, 2.0, 2.0, 1.0], pytnl._containers.Vector_float)
+    assert pytnl.algorithms.isAscending(unsorted) is False
+    assert pytnl.algorithms.isDescending(unsorted) is False
+    constant = create_container([3.0, 3.0, 3.0], pytnl._containers.Vector_float)
+    assert pytnl.algorithms.isAscending(constant) is True
+    assert pytnl.algorithms.isDescending(constant) is True
+
+
+def test_sort_bool() -> None:
+    b = create_container([True, False, True, False, False], pytnl._containers.Array_bool)
+    pytnl.algorithms.ascendingSort(b)
+    assert to_elements(b, 5) == [False, False, False, True, True]
+    assert pytnl.algorithms.isAscending(b) is True
+    pytnl.algorithms.descendingSort(b)
+    assert to_elements(b, 5) == [True, True, False, False, False]
+    assert pytnl.algorithms.isDescending(b) is True
+    pytnl.algorithms.sort(b, functionals.Less())
+    assert to_elements(b, 5) == [False, False, False, True, True]
+    b2 = create_container([False, True, True], pytnl._containers.Array_bool)
+    assert pytnl.algorithms.isAscending(b2) is True
+    assert pytnl.algorithms.isSorted(b2, functionals.Greater()) is False
+
+
+def test_sort_extreme_integers() -> None:
+    elements = [2**63 - 1, -(2**63), 0, -1, 1, 2**62, -(2**62)]
+    v = create_container(elements, pytnl._containers.Vector_int)
+    pytnl.algorithms.ascendingSort(v)
+    assert to_elements(v, len(elements)) == sorted(elements)
+    pytnl.algorithms.descendingSort(v)
+    assert to_elements(v, len(elements)) == sorted(elements, reverse=True)
+    assert pytnl.algorithms.isDescending(v) is True
+
+
+def test_sort_subrange_view() -> None:
+    elements = [5.0, 3.0, 8.0, 1.0, 9.0, 2.0, 7.0, 4.0, 6.0, 0.0]
+    v = create_container(elements, pytnl._containers.Vector_float)
+    view = v.getView(2, 7)
+    pytnl.algorithms.ascendingSort(view)
+    # only the view range is sorted, the elements outside are left untouched
+    assert to_elements(v, 10) == [5.0, 3.0, *sorted(elements[2:7]), 4.0, 6.0, 0.0]
+    assert pytnl.algorithms.isAscending(view) is True
+    assert pytnl.algorithms.isAscending(v) is False
+    # the checks work on const subrange views as well
+    assert pytnl.algorithms.isAscending(v.getConstView(2, 7)) is True
+    assert pytnl.algorithms.isAscending(v.getConstView(0, 4)) is False
+    pytnl.algorithms.descendingSort(view)
+    assert to_elements(v, 10) == [5.0, 3.0, *sorted(elements[2:7], reverse=True), 4.0, 6.0, 0.0]
+    assert pytnl.algorithms.isSorted(view, functionals.Greater()) is True
+
+
+def test_sort_result_types() -> None:
+    v = create_container([2.0, 1.0], pytnl._containers.Vector_float)
+    assert call_unchecked(pytnl.algorithms.ascendingSort, v) is None
+    assert isinstance(pytnl.algorithms.isAscending(v), bool)
+    assert isinstance(pytnl.algorithms.isDescending(v), bool)
+    assert isinstance(pytnl.algorithms.isSorted(v, functionals.Less()), bool)
+
+
+def test_sort_concrete_container_calls() -> None:
+    # the sort functions are callable with concrete container types (checked statically) and
+    # return None or bool as annotated (verified by the type checkers)
+    v = create_container([2.0, 1.0], pytnl._containers.Vector_float)
+    pytnl.algorithms.ascendingSort(v)
+    assert to_elements(v, 2) == [1.0, 2.0]
+    pytnl.algorithms.descendingSort(v)
+    assert to_elements(v, 2) == [2.0, 1.0]
+    pytnl.algorithms.sort(v, functionals.Less())
+    assert to_elements(v, 2) == [1.0, 2.0]
+    pytnl.algorithms.sort(v, functionals.Greater())
+    assert to_elements(v, 2) == [2.0, 1.0]
+    assert pytnl.algorithms.isAscending(v) is False
+    assert pytnl.algorithms.isDescending(v) is True
+    assert pytnl.algorithms.isSorted(v, functionals.Less()) is False
+    assert pytnl.algorithms.isSorted(v, functionals.Greater()) is True
+    pytnl.algorithms.ascendingSort(v.getView())
+    assert pytnl.algorithms.isAscending(v.getView()) is True
+    assert pytnl.algorithms.isAscending(v.getConstView()) is True
+
+
+def test_sort_large_containers() -> None:
+    # the host sort is serial (STLSort), but the sortedness checks use the parallel
+    # reduction, which splits into multiple OpenMP blocks above 1024 elements
+    size = 4096
+    elements = [float(i % 97) for i in range(size)]
+    v = create_container(elements, pytnl._containers.Vector_float)
+    assert pytnl.algorithms.isAscending(v) is False
+    pytnl.algorithms.ascendingSort(v)
+    assert to_elements(v, size) == sorted(elements)
+    assert pytnl.algorithms.isAscending(v) is True
+    pytnl.algorithms.descendingSort(v)
+    assert to_elements(v, size) == sorted(elements, reverse=True)
+    assert pytnl.algorithms.isDescending(v) is True
+    assert pytnl.algorithms.isSorted(v, functionals.Greater()) is True
+
+    int_elements = [(i * 2654435761) % 10007 - 5000 for i in range(size)]
+    vi = create_container(int_elements, pytnl._containers.Vector_int)
+    pytnl.algorithms.sort(vi, functionals.Less())
+    assert to_elements(vi, size) == sorted(int_elements)
+    pytnl.algorithms.sort(vi, functionals.Greater())
+    assert to_elements(vi, size) == sorted(int_elements, reverse=True)
+
+
+# ----------------------
+# Sort: error handling
+# ----------------------
+
+
+def test_sort_const_view_rejected() -> None:
+    v = create_container([1.0, 2.0], pytnl._containers.Vector_float)
+    const_view = v.getConstView()
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.ascendingSort, const_view)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.descendingSort, const_view)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.sort, const_view, functionals.Less())
+
+
+def test_sort_unsupported_combinations() -> None:
+    vc = pytnl._containers.Vector_complex(2)
+    vf = pytnl._containers.Vector_float(2)
+    # complex values have no ordering, so they cannot be sorted or checked
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.ascendingSort, vc)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.descendingSort, vc)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.sort, vc, functionals.Less())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isSorted, vc, functionals.Less())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isAscending, vc)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isDescending, vc)
+    # only the comparison function objects are valid comparators
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.sort, vf, functionals.Plus())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.sort, vf, functionals.Min())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isSorted, vf, functionals.Plus())
+    with pytest.raises(TypeError):
+        # the comparator must be an instance, not the class
+        call_unchecked(pytnl.algorithms.sort, vf, functionals.Less)
+
+
+def test_sort_dispatch_errors() -> None:
+    v = pytnl._containers.Vector_float(2)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.ascendingSort, [1.0, 2.0])
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.descendingSort, [1.0, 2.0])
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.sort, v, "less")
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isAscending, [1.0, 2.0])
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isSorted, v, "less")
+
+
+def test_sort_unsupported_containers() -> None:
+    static = pytnl._containers.StaticVector_3_float([3.0, 1.0, 2.0])
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.ascendingSort, static)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.descendingSort, static)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.sort, static, functionals.Less())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isAscending, static)
+    # NDArray containers are not supported, not even 1D ones
+    nd1 = pytnl._containers.NDArray_1_int()
+    nd1.setSizes(3)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.ascendingSort, nd1)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isAscending, nd1)
+    # DistributedArray containers are not supported either
+    da = pytnl._containers.DistributedArray_int()
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.ascendingSort, da)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.sort, da, functionals.Greater())
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isAscending, da)
+    with pytest.raises(TypeError):
+        call_unchecked(pytnl.algorithms.isSorted, da, functionals.Less())
 
 
 def test_alias_types_runtime_safe() -> None:

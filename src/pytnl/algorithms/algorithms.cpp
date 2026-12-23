@@ -3,10 +3,12 @@
 
 #include <TNL/Algorithms/reduce.h>
 #include <TNL/Algorithms/scan.h>
+#include <TNL/Algorithms/sort.h>
 #include <TNL/Functional.h>
 
 #include <pytnl/algorithms/reduce_functions.h>
 #include <pytnl/algorithms/scan_functions.h>
+#include <pytnl/algorithms/sort_functions.h>
 
 using namespace TNL::Containers;
 
@@ -37,6 +39,12 @@ export_functionals( nb::module_& m )
       .def( nb::init<>() );
    nb::class_< TNL::AnyWithArg >( submodule, "AnyWithArg", "Function object returning the first nonzero value and its index." )
       .def( nb::init<>() );
+
+   // Comparison function objects used as comparators by the sorting functions. Only Less and
+   // Greater are registered - they induce a strict weak ordering, which the sorting algorithms
+   // require (LessEqual and GreaterEqual do not).
+   nb::class_< TNL::Less >( submodule, "Less", "Function object implementing x < y." ).def( nb::init<>() );
+   nb::class_< TNL::Greater >( submodule, "Greater", "Function object implementing x > y." ).def( nb::init<>() );
 }
 
 // Python module definition
@@ -73,4 +81,17 @@ NB_MODULE( _algorithms, m )
    def_inplace_scan_functions< _array_view< IndexType > >( m );
    def_inplace_scan_functions< _array_view< RealType > >( m );
    def_inplace_scan_functions< _array_view< ComplexType > >( m );
+
+   // sorting: mutable views only (sorting requires an ordering, so complex arrays are not supported)
+   def_sort_functions< _array_view< bool > >( m );
+   def_sort_functions< _array_view< IndexType > >( m );
+   def_sort_functions< _array_view< RealType > >( m );
+
+   // sortedness checks: mutable and const views (funnels into the same kernels as the mutable views)
+   def_is_sorted_functions< _array_view< bool > >( m );
+   def_is_sorted_functions< _array_view< bool const > >( m );
+   def_is_sorted_functions< _array_view< IndexType > >( m );
+   def_is_sorted_functions< _array_view< IndexType const > >( m );
+   def_is_sorted_functions< _array_view< RealType > >( m );
+   def_is_sorted_functions< _array_view< RealType const > >( m );
 }

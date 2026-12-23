@@ -3,11 +3,13 @@
 
 #include <TNL/Algorithms/reduce.h>
 #include <TNL/Algorithms/scan.h>
+#include <TNL/Algorithms/sort.h>
 #include <TNL/Arithmetics/Complex.h>
 #include <TNL/Functional.h>
 
 #include <pytnl/algorithms/reduce_functions.h>
 #include <pytnl/algorithms/scan_functions.h>
+#include <pytnl/algorithms/sort_functions.h>
 #include <pytnl/complex_caster.h>
 
 using namespace TNL::Containers;
@@ -53,4 +55,17 @@ NB_MODULE( _algorithms_cuda, m )
    def_inplace_scan_functions< _array_view< IndexType > >( m );
    def_inplace_scan_functions< _array_view< RealType > >( m );
    def_inplace_scan_functions< _array_view< CudaComplex > >( m );
+
+   // sorting: mutable views only (sorting requires an ordering, so complex arrays are not supported)
+   def_sort_functions< _array_view< bool > >( m );
+   def_sort_functions< _array_view< IndexType > >( m );
+   def_sort_functions< _array_view< RealType > >( m );
+
+   // sortedness checks: mutable and const views (funnels into the same kernels as the mutable views)
+   def_is_sorted_functions< _array_view< bool > >( m );
+   def_is_sorted_functions< _array_view< bool const > >( m );
+   def_is_sorted_functions< _array_view< IndexType > >( m );
+   def_is_sorted_functions< _array_view< IndexType const > >( m );
+   def_is_sorted_functions< _array_view< RealType > >( m );
+   def_is_sorted_functions< _array_view< RealType const > >( m );
 }
