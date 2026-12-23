@@ -64,6 +64,12 @@ set(src_solvers_cuda solvers/solvers.cu)
 if(PyTNL_BUILD_CUDA)
     nanobind_add_module(_solvers_cuda NB_SUPPRESS_WARNINGS ${src_solvers_cuda})
 endif()
+set(src_algorithms algorithms/algorithms.cpp)
+nanobind_add_module(_algorithms NB_SUPPRESS_WARNINGS ${src_algorithms})
+set(src_algorithms_cuda algorithms/algorithms.cu)
+if(PyTNL_BUILD_CUDA)
+    nanobind_add_module(_algorithms_cuda NB_SUPPRESS_WARNINGS ${src_algorithms_cuda})
+endif()
 
 # add dependencies
 target_compile_definitions(_meshes PUBLIC "-DHAVE_ZLIB -DHAVE_TINYXML2")
@@ -102,7 +108,13 @@ if(CMAKE_EXPORT_COMPILE_COMMANDS)
 endif()
 
 # define a list of modules
-set(modules _containers _matrices _meshes _solvers)
+set(modules
+    _containers
+    _matrices
+    _meshes
+    _solvers
+    _algorithms
+)
 
 # define a mapping for stub files
 # (needed because the stubgen in recursive mode may generate multiple files
@@ -115,6 +127,8 @@ set(module_stubs__meshes _meshes/__init__.pyi _meshes/topologies.pyi)
 set(module_stubs__meshes_cuda _meshes_cuda.pyi)
 set(module_stubs__solvers _solvers/__init__.pyi _solvers/ode_methods.pyi)
 set(module_stubs__solvers_cuda _solvers_cuda.pyi)
+set(module_stubs__algorithms _algorithms/__init__.pyi _algorithms/functionals.pyi)
+set(module_stubs__algorithms_cuda _algorithms_cuda.pyi)
 
 # define a mapping for dependencies between the modules
 set(module_depends__containers)
@@ -122,13 +136,22 @@ set(module_depends__matrices _containers)
 set(module_depends__meshes _containers)
 set(module_depends__solvers _containers)
 set(module_depends__solvers_cuda _containers_cuda _solvers _containers)
+set(module_depends__algorithms _containers)
 
 # add CUDA modules
 if(PyTNL_BUILD_CUDA)
-    list(APPEND modules _containers_cuda _matrices_cuda _meshes_cuda _solvers_cuda)
+    list(
+        APPEND modules
+        _containers_cuda
+        _matrices_cuda
+        _meshes_cuda
+        _solvers_cuda
+        _algorithms_cuda
+    )
     set(module_depends__containers_cuda _containers)
     set(module_depends__matrices_cuda _containers_cuda _containers)
     set(module_depends__meshes_cuda _containers_cuda _meshes _containers)
+    set(module_depends__algorithms_cuda _containers_cuda _algorithms _containers)
 endif()
 
 # locate nanobind's stubgen.py (layout differs between system package and FetchContent)
