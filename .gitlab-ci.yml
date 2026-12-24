@@ -208,6 +208,8 @@ Python_build:
     - mpirun -np 2 python -m pytest -m mpi -n 0
     - mypy
     - basedpyright
+  variables:
+    DEBIAN_FRONTEND: noninteractive
   parallel:
     matrix:
       - DISTRO: "Alpine"
@@ -248,6 +250,8 @@ Ubuntu_cmake:
     - python3 -m pip install numpy>=2.2.5 mpi4py numba
     - python3 -m pytest
     - mpirun -np 2 python3 -m pytest -m mpi -n 0
+  variables:
+    DEBIAN_FRONTEND: noninteractive
   parallel:
     matrix:
       - BUILD_TYPE:
@@ -273,6 +277,8 @@ Ubuntu_pip:
     - mpirun -np 2 pytest -m mpi -n 0
     - mypy
     - basedpyright
+  variables:
+    DEBIAN_FRONTEND: noninteractive
 
 documentation:
   stage: build
