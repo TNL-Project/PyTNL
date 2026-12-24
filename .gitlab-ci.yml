@@ -1,5 +1,11 @@
 default:
   interruptible: true
+  id_tokens:
+    # generate auth token for Jacamar CI executor on GPX cluster
+    JACAMAR_ID_TOKEN:
+      aud: https://gitlab.com
+  tags:
+    - slurm
 
 stages:
   - lint
@@ -98,12 +104,11 @@ Arch_cmake:
 Arch_cmake_cuda:
   stage: build
   image: "registry.gitlab.com/tnl-project/container-images/archlinux-cuda:latest"
-  tags:
-    - nvidia
   # don't wait for jobs in previous stages to complete before starting this job
   needs: []
   variables:
     OMPI_MCA_accelerator: "cuda"
+    SCHEDULER_PARAMETERS: "--gres=gpu:1"
   before_script:
     - pacman -Suy --needed --noconfirm git cmake ninja python openmpi
     - pacman -Suy --needed --noconfirm python-numpy python-mpi4py python-numba python-cupy python-numba-cuda-mlir
@@ -160,12 +165,11 @@ Arch_pip:
 Arch_pip_cuda:
   stage: build
   image: "registry.gitlab.com/tnl-project/container-images/archlinux-cuda:latest"
-  tags:
-    - nvidia
   # don't wait for jobs in previous stages to complete before starting this job
   needs: []
   variables:
     OMPI_MCA_accelerator: "cuda"
+    SCHEDULER_PARAMETERS: "--gres=gpu:1"
   before_script:
     - pacman -Suy --needed --noconfirm git cmake ninja python openmpi
   script:
@@ -181,6 +185,9 @@ Arch_pip_cuda:
 Python_build:
   stage: build
   image: "docker.io/library/python:${IMAGE_TAG}"
+  tags:
+    # Jacamar requires bash in the image, Alpine does not have it
+    - docker
   # don't wait for jobs in previous stages to complete before starting this job
   needs: []
   before_script:
@@ -201,6 +208,8 @@ Python_build:
     - mpirun -np 2 python -m pytest -m mpi -n 0
     - mypy
     - basedpyright
+  variables:
+    DEBIAN_FRONTEND: noninteractive
   parallel:
     matrix:
       - DISTRO: "Alpine"
@@ -241,6 +250,8 @@ Ubuntu_cmake:
     - python3 -m pip install numpy>=2.2.5 mpi4py numba
     - python3 -m pytest
     - mpirun -np 2 python3 -m pytest -m mpi -n 0
+  variables:
+    DEBIAN_FRONTEND: noninteractive
   parallel:
     matrix:
       - BUILD_TYPE:
@@ -266,6 +277,8 @@ Ubuntu_pip:
     - mpirun -np 2 pytest -m mpi -n 0
     - mypy
     - basedpyright
+  variables:
+    DEBIAN_FRONTEND: noninteractive
 
 documentation:
   stage: build
